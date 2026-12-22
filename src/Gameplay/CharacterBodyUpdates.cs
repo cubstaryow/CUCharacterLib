@@ -79,7 +79,7 @@ namespace CUCharacterLib
             __state.Shock = __instance.shock;
         }
 
-        [HarmonyPostfix, HarmonyPriority(Priority.Last)]
+        [HarmonyPostfix, HarmonyPriority(Priority.First)]
         private static void After(Body __instance, Frame __state, bool __runOriginal)
         {
             var identity = __state.Identity;
