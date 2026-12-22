@@ -1,0 +1,24 @@
+CUCharacterLib
+https://github.com/cubstaryow/CUCharacterLib
+Maintained by cubstaryow
+
+Source code — SPDX-License-Identifier: MPL-2.0
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+The full license is included in LICENSE. CUCharacterLib was originally
+developed in https://github.com/cubstaryow/DDExcNet-CUmodM.
+
+Artwork
+
+The README banner (docs/assets/banner.png) is excluded from the source
+code license. All rights in the artwork are reserved by their respective
+holders to the extent applicable.
+
+Third-party software
+
+Casualties: Unknown, Unity, BepInEx, Harmony, Newtonsoft.Json, CUCoreLib
+and optional integrations remain subject to their own terms. Their
+assemblies and game assets are not distributed in this source repository.
