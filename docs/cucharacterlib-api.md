@@ -1,13 +1,19 @@
 # CUCharacterLib 角色开发指南与 API
 
-适用于本次构建的 **CUCharacterLib 0.4.4 · API v1**，插件 GUID 为 `net.cucharacterlib`。依赖 BepInEx 和 CUCoreLib（CCL，`net.cucorelib`）。Together、QoL 和 DDEN 均为可选组件。相同版本号的旧 DLL 可能缺少本文的效果、Body 回调和物品绑定接口，开发与联机请使用同一批 DLL。
+适用于本次构建的 **CUCharacterLib 0.5.0 · API v1**，插件 GUID 为 `net.cucharacterlib`。依赖 BepInEx 和 CUCoreLib（CCL，`net.cucorelib`）。Together、QoL 和 DDEN 均为可选组件。相同版本号的旧 DLL 可能缺少本文的效果、Body 回调和物品绑定接口，开发与联机请使用同一批 DLL。
+
+使用 0.5 的新接口时，在插件类上声明 `[BepInDependency("net.cucharacterlib", "0.5.0")]`。API 代际仍是 v1，但旧 DLL 缺少这些成员。角色和扩展模块均由 C# 插件注册。
 
 ## 先选入口
 
 | 想做什么 | 从哪里开始 | 谁负责剩下的工作 |
 |---|---|---|
 | 选角、图鉴、初始属性、皮肤、台词 | `CharacterDefinition` → `CharacterRegistry.Register` | 角色包提供素材和文案 |
-| 改自己的医疗面板 | `MedicalDisplayName`、`MedicalHeadResolver` | 仅在本机查看自己时生效，头像由角色包提供 |
+| 改自己的医疗头像和种族名 | `MedicalDisplayName`、`MedicalHeadResolver` | 本机查看自己时生效，头像由角色包提供 |
+| 添加挂件、粒子和叫声 | `LimbSpriteResolver`、`Presentation` | 各端安装相同素材，见第 1 节 |
+| 显示角色信息和冷却 | `Presentation.MedicalBars`、`CharacterSkills.ConfigureBar` | 状态条读取进度，主动技能由库计时，见第 3 节 |
+| 控制自爆和个人仪表 | `CharacterChip` | 角色设默认值，权威端可按身体覆盖，见第 2 节 |
+| 向库添加独立模块 | `ICharacterModule`、`CharacterModules.Register` | 由 BepInEx 加载扩展 DLL，见第 3 节 |
 | 改移速、护甲、心情、恢复 | `Modifiers` 常驻，`CharacterEffects` 临时增减 | 非原生伤害和食物特例由角色包处理 |
 | 每隔一段时间执行、按属性成长 | `CharacterBodyAbility`、`CharacterCalculations` | 角色包决定公式、阈值和触发时机 |
 | 跨角色复用行为 | `CharacterAbilities.RegisterFor` | 每个身体创建独立实例 |
@@ -28,7 +34,7 @@ using BepInEx;
 using CUCharacterLib;
 
 [BepInPlugin("example.wanderer", "Wanderer", "1.0.0")]
-[BepInDependency("net.cucharacterlib")]
+[BepInDependency("net.cucharacterlib", "0.5.0")]
 public sealed class WandererPlugin : BaseUnityPlugin
 {
     private const string Id = "example.wanderer:main";
@@ -108,6 +114,52 @@ public sealed class WandererPlugin : BaseUnityPlugin
 
 龙裔 0.1.26 默认读取内嵌的 66×69 正面医疗图，沿用面板的伤情着色。外部皮肤可同时提供 `WoundView/headoutline.png` 和 `WoundView/headMiddle.png`，缺图或加载失败时整对回退到内嵌资源。只替换身体皮肤不会再自动生成医疗头像。使用 `new MedicalHead(outline, fill, fitToStock: true)` 可按图像与原图的像素尺寸比例调整显示区域。默认两参数构造保留原布局。
 
+### 分部位贴图、挂件与专属叫声
+
+在注册前设置 `CharacterDefinition.LimbSpriteResolver`。库为每个身体肢体调用 `(Body body, Limb limb, Sprite original) => Sprite`，返回 null 时再按原精灵名尝试 `BodySpriteResolver`。脸部与尾巴仍走原有名称解析。不要把携带的物品当作身体部位。
+
+下面的方法放在角色插件类内。资源由插件预先加载，示例用头部锚点和两张贴图演示受伤阶段。引用 `UnityEngine.AudioModule` 和 `UnityEngine.ParticleSystemModule`，并在文件顶部加入 `using UnityEngine;`。
+
+```csharp
+private static void SetAppearance(CharacterDefinition definition, Sprite head,
+    Sprite normal, Sprite wounded, ParticleSystem sparks, AudioClip call)
+{
+    definition.LimbSpriteResolver = (body, limb, original) =>
+        body.limbs != null && body.limbs.Length > 0 && limb == body.limbs[0] ? head : null;
+    definition.Presentation = new CharacterPresentation
+    {
+        BarkSounds = new[] { call },
+        Attachments = new[]
+        {
+            new CharacterAttachment
+            {
+                Anchor = body => body.limbs != null && body.limbs.Length > 0
+                    ? body.limbs[0]?.transform : null,
+                Offset = new Vector3(0, 0.2f, 0),
+                Sprites = new[] { normal, wounded },
+                Stage = body => body.alive ? (body.brainHealth < 50f ? 1 : 0) : -1,
+                Particles = sparks,
+                Emission = body => body.brainHealth < 50f ? 1f : 0f
+            }
+        },
+        MedicalBars = new[]
+        {
+            new CharacterMedicalBar
+            {
+                Label = new LocalizedText("体力", "Stamina"),
+                Fraction = body => body.stamina / 100f,
+                Color = new Color(0.1f, 0.4f, 0.5f)
+            }
+        }
+    };
+}
+```
+
+- `Anchor` 省略时挂在身体根节点。挂载时解析一次，返回空、身体外部或物品下的节点会跳过。用 `Offset`、`Scale`、`Rotation`（Z 轴角度）和 `SortingOffset`（默认 1）调整局部外观。
+- `Stage` 每帧读取，默认 0，超过范围取最后一张，负数隐藏整个挂件。可只配粒子。使用循环播放且停止时不自动销毁的粒子预制体。`Emission` 按 0～10 倍调整每秒发射率，0 停止发射。库在解绑时销毁挂件副本，原始资源仍由插件管理。
+- `BarkSounds` 为 `AudioClip[]`。原版和 Together 触发 `PantSound.Bark()` 时临时使用这些音频，缺失或含空片段时保留原声。Together 转发叫声事件，各端独立挑选变体。要求同声时只提供一个片段。网络不传音频、贴图、粒子或回调。
+- 远端也会执行挂件显示回调。需要各端一致的效果时，读取各端共有的身体数据。私有角色状态只同步给拥有者。专服跳过内置表现模块。
+
 ## 2. 属性、生命与增减益
 
 将常驻值填入 `CharacterDefinition.Modifiers`。`EffectiveModifiers` 选用主机覆盖或本地配置。`CharacterModifiers.Get(body)` 再合并该身体的效果，返回值可能共享或缓存，请只读。默认倍率 1，额外恢复和加值 0，免疫关闭。
@@ -115,6 +167,11 @@ public sealed class WandererPlugin : BaseUnityPlugin
 | `CharacterModifierProfile` 字段 | 库实际处理的范围 |
 |---|---|
 | `MoveSpeedMultiplier`、`JumpSpeedMultiplier` | 原版实际最大移速和跳速。外部直接改刚体速度的路径不在内 |
+| `HasFur`、`HasGills`、`CanRead` | 三者均为可空布尔值，默认 null 沿用原版。前两项在清除身份时还原。允许阅读仍受 mindWipe 限制 |
+| `InsulationBonus`、`ClottingSpeedMultiplier` | 总保温加值限制在 −10～10，调整后最低 0.5。凝血速度倍率限制在 0～10。默认分别为 0 和 1 |
+| `RadiationGainMultiplier`、`VenomGainMultiplier`、`SicknessGainMultiplier` | 权威端缩放 Body.Update 内辐射病、当前毒素量、反胃值的正净增量。毒素只处理 venomCurrent，库存 venomTotal 保留 |
+| `HearingGainMultiplier`、`WetnessGainMultiplier`、`InternalBleedingGainMultiplier` | 同样处理听力损失、潮湿和内出血。上述六项倍率默认 1，限制在 0～10，不影响净减少或更新外的直接写入 |
+| `AllowChipSelfDestruct`、`KeepChipFunctions` | 默认分别为 true 和 false。前者关闭时，后者决定个人仪表是否可用 |
 | `ArmorMultiplier` | 乘在 `Limb.GetArmorReduction()` 的正值结果上。面板百分比为 `100 × (1 − 1 / 最终倍率)`。基础 1 时，1.25 对应 20%，2 对应 50%。装备、难度、出生保护会改变结果。直接扣血不经过此公式 |
 | `SkinHealMultiplier`、`MuscleHealMultiplier` | 缩放原版正向皮肤、肌肉愈合速率。零基础愈合需要额外恢复 |
 | `HeatResistance`、`ColdResistance` | 0～1，减少体温在 37°C 以上继续升温或以下继续降温的变化。锁温、清中暑由扩展实现 |
@@ -143,6 +200,20 @@ public sealed class WandererPlugin : BaseUnityPlugin
 `CharacterRecovery.Apply(body, profile, seconds)` 可在条件满足时手动结算正恢复，限存活身体、权威端和有效正时间。`CharacterModifiers` 还提供与上表同名的移动、跳跃、耐温、饥渴、体力消耗、心情查询，以及 `HasNauseaImmunity`、`HasCorpsePenaltyImmunity`。
 
 读取血量用 `CharacterVitals.CapacityLiters(body)` 和 `CharacterVitals.BloodLiters(body)`。例如满容量 6 L 时，原版 bloodVolume 为 100、0、−100 分别表示 6、3、0 L。修改容量保留血量比例，不能把 bloodVolume 当作升数。
+
+### 芯片自爆与个人仪表
+
+| 默认修正档设置 | `CharacterChipMode` | 自爆和仪表行为 |
+|---|---|---|
+| `AllowChipSelfDestruct = true` | `Vanilla` | 库放行原版流程，仪表跟随世界设置，忽略 KeepChipFunctions |
+| 两项均为 false | `Disabled` | 拦截芯片自爆，关闭个人芯片仪表，冷却显示估算 |
+| `AllowChipSelfDestruct = false, KeepChipFunctions = true` | `Custom` | 拦截芯片自爆，无芯片世界也保留个人仪表和整数冷却秒数 |
+
+查询用 `CharacterChip.GetMode(body)`、`AllowSelfDestruct(body)` 和 `HasFunctions(body)`。前者返回当前模式，后两者分别表示库是否放行自爆、个人仪表是否可用。判断冷却显示精度时使用 `HasFunctions`。
+
+安装自制芯片时在权威端调用 `CharacterChip.SetMode(body, CharacterChipMode.Custom)`，拆除后可传 `CharacterChipMode.Disabled`。传 `null` 删除覆盖并恢复角色默认，显式传 `Vanilla` 则强制跟随原版。调用返回 bool，非权威端、无角色身份或删除不存在的覆盖时返回 false。覆盖随角色状态保存并同步给本人。保留状态键 `cucharacterlib.chip.v1`。
+
+库处理原版自爆入口和倒计时、Together 请求及主机执行路径。个人仪表覆盖涉及医疗、深度、弹药和部分状态提示，不更改世界无芯片设置、结局规则或他人的身份。其他模组直接写入致死伤害不在拦截范围内。芯片物品、配方与安装条件由扩展实现。
 
 ### 分类护甲与再生
 
@@ -197,6 +268,37 @@ bool applied = CharacterEffects.Apply(body, new CharacterEffect
 
 Body 回调只处理已激活、存活、原更新执行且不在加载中的身体。客户端仅处理本地身体。更新中死亡或更换身份会跳过后置。回调无取消原版更新的返回值。避免每帧扫描世界、整包物品或发 RPC。
 
+### 加载独立模块
+
+在依赖本库的 BepInEx 插件 `Awake` 中调用一次 `CharacterModules.Register(new RestModule())`。模块和普通角色插件一样安装到 `BepInEx/plugins`。不要把未注册的类库放进目录后期待自动发现。模块 ID 去除首尾空格，忽略大小写。空 ID、重复 ID 和首次身体挂载后注册都会返回 false。运行中不支持注销或热重载。
+
+以下类放在第 1 节的 `WandererPlugin` 内。使用它时，把原来的 `CharacterAbilities.Register(Id, "rest", ...)` 整行替换为上述模块注册调用，避免同一恢复执行两次。
+
+```csharp
+private sealed class RestModule : ICharacterModule
+{
+    public string Id => "example.wanderer.rest";
+
+    public CharacterAbility Create(CharacterDefinition definition, Body body)
+    {
+        if (definition.Id != WandererPlugin.Id) return null;
+        return new RestAbility();
+    }
+}
+```
+
+库先按注册顺序调用模块的 `Create`，再创建该角色单独注册的能力。每个身体返回新实例，跳过某个角色就返回 null。实例使用本节的挂载、恢复、更新和解绑回调，解绑按创建顺序逆序执行。`CharacterAbilities.GetRegistered` 只列出按角色注册的工厂。
+
+需要更新其他玩家身上的显示时，让返回的能力实例同时实现 `ICharacterPresentation.LateTick(Body body, float deltaTime)`。该回调也会在非本地身体上执行，只处理表现，不结算玩法。自定义模块需自行跳过专服上的渲染。跨模块查询使用 `CharacterModules.TryGet<T>(moduleId, out var module)`，先检查返回值。
+
+下列接口均继承 `ICharacterModule`。0.5.0 仅提供约定，库不创建真实肢体、独立伤势或碰撞箱。实现模块负责清理、持久化和联机校验。
+
+| 可选服务 | 方法 |
+|---|---|
+| `ICharacterLimbModule` | `TryAttach(body, partId, anchor, out limb)`、`TryGet(body, partId, out limb)`、`Remove(body, partId)` |
+| `ICharacterInjuryModule` | `TryGetSeverity(body, partId, injuryId, out severity)`、`TrySetSeverity(body, partId, injuryId, severity)` |
+| `ICharacterColliderModule` | `TrySetBox(body, partId, offset, size)`、`Restore(body, partId)`，偏移和尺寸使用 Vector2 |
+
 ### 主动技能和附近玩家
 
 加载时注册一次。下面是一个独立示例，施放时消耗 15 体力，20 个模拟秒内不能重复施放。示例不会给龙裔添加新按键。
@@ -209,6 +311,8 @@ CharacterSkills.Register(Id, "mend", 20f, body =>
     return false;
 }, staminaCost: 15f, canUse: body => body.hunger > 20f);
 
+CharacterSkills.ConfigureBar(Id, "mend", new LocalizedText("再生", "Mend"));
+
 // 在本地按键按下或按钮点击时调用一次
 CharacterSkills.Request(Id, "mend", reply => Logger.LogInfo(reply.ToString()));
 ```
@@ -218,6 +322,22 @@ CharacterSkills.Request(Id, "mend", reply => Logger.LogInfo(reply.ToString()));
 - `IsCoolingDown(body, skillId)` 判断是否冷却。冷却随实例保存、重连恢复，占一个效果名额。保留 `cucharacterlib.skill.` 前缀和内部 `$timer` 属性。通用 `CharacterEffects.Remaining(body, effectId)` 取最长剩余秒数，未找到为 0，永久效果为正无穷。权威端计时，拥有者只在收到状态时刷新数值，不应将客户端读数当作逐帧倒计时。
 - `CharacterSocial.VisitNearby(source, radius, visit)` 仅权威端遍历已知玩家，返回调用次数。按二维世界距离筛选，排除本人和死亡身体，包含原版玩家。建议在 TickInterval 中调用。单独判断用 `InRange(source, other, radius)`。队伍、视线和是否允许增益由角色包判断。
 - 动态外观可写成 `definition.VisualStyle = body => new CharacterVisualStyle { Eyes = body.sleeping ? Color.gray : Color.white };`。只改变显示，不改 AI 仇恨或碰撞。其他客户端无法读取玩家私有状态，跨端一致的外观应使用各端都能看到的身体数据。
+
+### 右侧角色信息面板
+
+打开医疗界面时，库把角色信息放在右侧技能区 `SkillsBack` 下方。原版时间栏 `TimeBack` 可见时，面板排在时间栏下面。状态条在前，主动技能冷却条在后。面板高度随可见行数变化，空面板隐藏。左侧肢体伤势区不放冷却条。
+
+| 需求 | 接口与行为 |
+|---|---|
+| 自定义状态条 | 设置 `definition.Presentation.MedicalBars`，见第 1 节。每个 `CharacterMedicalBar` 提供 `Label`、`Color`、`Fraction` 和可选 `Offset`。Fraction 读取当前查看的身体，返回 0～1，面板显示整数百分比。查看队友时只使用该端可见的数据 |
+| 本库主动技能 | `CharacterSkills.Register` 成功后自动生成本人的冷却条。默认名称是技能 ID。随后用 `ConfigureBar(characterId, skillId, label, visible)` 设置双语名称和可选显示条件。查不到技能时返回 false |
+| 外部技能计时器 | `CharacterSkills.RegisterCooldownBar(characterId, skillId, duration, remaining, label, visible)` 只登记显示。duration 是正有限总秒数，remaining 为 `Func<Body, float>`，返回剩余秒数，负值或非有限值隐藏该行。label、visible 可省略。同名行注册失败。技能执行、计时、存档和同步仍由扩展负责 |
+
+在首次挂载前注册。可选的 `visible` 为 `Func<Body, bool>`，适合判断是否已学会或已装备。面板不会调用施放条件 `canUse`。体力不足也可以查看冷却，冷却完成只表示计时结束。显示回调应只读且轻量。
+
+- 有芯片功能时，剩余时间向上取整。例如 2.4 秒显示 3 秒，不足 1 秒显示 1 秒，结束时显示“冷却完成”。本库技能在客机按最后一次主机快照推算，推算到零但主机尚未确认时显示“确认中”。
+- 无芯片功能时，冷却进度只显示 10%、30%、50%、70%、90% 五档估算。最后一档同时覆盖即将完成和已完成。自定义状态条不会自动模糊，敏感数据应由角色包自行处理。
+- 所有读数只用于显示。技能仍由权威端按原始模拟时间判定，显示精度不会影响体力消耗、实际冷却或释放条件。
 
 ### 公式与能力目录
 
@@ -336,11 +456,23 @@ bool registered = CharacterBoundItems.Register(new BoundItemDefinition
 
 ## 6. 发布前检查
 
+### RaceFramework 选角兼容
+
+同时安装 RaceFramework **0.6.4** 时，可在 `BepInEx/config/net.cucharacterlib.cfg` 的 `[Compatibility]` 下设置 `RaceFramework064Menu = true`，重启后生效。默认关闭，仅对该版本安装实验性选角补丁。
+
+对方翻页后，从本库图鉴选角时按原版模板定位，避免把模板编号当成当前页列号。切回对方种族或原版角色时清理本库菜单选择。两边的角色定义、存档和网络身份仍各自维护。该开关不迁移角色，不合并两套能力，也不保证所有模组组合兼容。
+
+### 验收清单
+
 - 使用本批配套的角色库和角色 DLL。联机两端分别查看自己、队友，再切回自己，确认种族、昵称、伤情颜色和头像都正确。读档和重连后检查容量与等级效果，确认饮食只结算一次。
 
 | 场景 | 应检查的结果 |
 |---|---|
 | 新局、存读档、身体重建 | 初始物品不重复，升级属性保留，持久效果剩余时间正确，派生效果无重复层 |
+| 面板与技能 | 切换本人和队友，检查时间栏避让、空面板隐藏、整数秒、无芯片估算和客机等待确认 |
+| 角色表现 | 换角后无残留挂件和粒子。两端各触发一次叫声，检查是否重复播放和缺素材时的回退 |
+| 芯片 | 分别检查三种模式、本人与队友仪表、存读档、倒计时中切换模式和主机拦截。确认世界设置未变 |
+| 双库选角 | 对方翻页后选本库角色，再切回原版和对方种族。核对模板、图鉴、重连和各自存档 |
 | 两人选同一角色 | InstanceId 不同，互相拾取、穿戴、交易、合成时按绑定种类处理。测试断线重连、死亡和换角 |
 | 房主、专服、远程客户端 | 一次请求只结算一次，本地展示与主机结果一致。缺少角色包时检查占位和回退 |
 | 性能与兼容 | 空闲时无重复发物或持续发包。检查 BepInEx 日志中的注册失败、缺失资源、补丁失败和回调异常 |

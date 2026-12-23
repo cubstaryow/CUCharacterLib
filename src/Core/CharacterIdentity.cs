@@ -7,6 +7,7 @@ namespace CUCharacterLib
     /// <summary>Marks a Body as a registered custom character. charType itself stays the template species.</summary>
     public sealed class CharacterIdentity : MonoBehaviour
     {
+        internal bool? OriginalFur, OriginalGills;
         public string CharacterId;
         public string InstanceId { get; internal set; }
         public string SlotId;

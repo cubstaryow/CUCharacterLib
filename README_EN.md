@@ -4,7 +4,7 @@
 
 A custom character library for **Casualties: Unknown**. Register a character once and the library handles selection, persistent identity, multiplayer synchronization and recovery after loading a save.
 
-**0.4.4 · API v1 · Experimental** · [中文](README.md) · [API guide in Chinese](docs/cucharacterlib-api.md) · [MPL-2.0](LICENSE)
+**0.5.0 · API v1 · Experimental** · [中文](README.md) · [API guide in Chinese](docs/cucharacterlib-api.md) · [MPL-2.0](LICENSE)
 
 ## Installation
 

@@ -65,7 +65,9 @@ namespace CUCharacterLib
         public static bool UnregisterHandler(string characterId, string operation)
         {
             if (string.IsNullOrWhiteSpace(characterId) || string.IsNullOrWhiteSpace(operation)) return false;
-            return Handlers.TryGetValue(characterId.Trim(), out var ops) && ops.Remove(operation.Trim());
+            if (!Handlers.TryGetValue(characterId.Trim(), out var ops) || !ops.Remove(operation.Trim())) return false;
+            CharacterSkills.RemoveBar(characterId.Trim(), operation.Trim());
+            return true;
         }
 
         /// <summary>Operations registered for a character (includes the library's built-in bound-item ensure op).</summary>

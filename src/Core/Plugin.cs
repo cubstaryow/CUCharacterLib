@@ -12,7 +12,7 @@ namespace CUCharacterLib
     public sealed class CharacterLibPlugin : BaseUnityPlugin
     {
         public const string Guid = "net.cucharacterlib";
-        public const string Version = "0.4.4";
+        public const string Version = "0.5.0";
 
         internal static ManualLogSource Log;
         internal static CharacterLibPlugin Instance;
@@ -40,6 +40,7 @@ namespace CUCharacterLib
 
             try
             {
+                CharacterModules.Register(new CharacterPresentationModule());
                 _harmony = new Harmony(Guid);
                 _harmony.PatchAll(typeof(CharacterLibPlugin).Assembly);
                 SaveRegistry.RegisterBodyProvider(Guid + ".character.v1", new CharacterSaveProvider());
@@ -64,6 +65,14 @@ namespace CUCharacterLib
             }
         }
 
+        private void Start()
+        {
+            if (_harmony != null) CharacterChip.Install(_harmony);
+            if (_harmony != null && Config.Bind("Compatibility", "RaceFramework064Menu", false,
+                "实验性选角兼容，仅适用于 RaceFramework 0.6.4。重启后生效。").Value)
+                RaceFrameworkMenu.Install(_harmony);
+        }
+
         private void Update()
         {
             CharacterNetwork.Tick();
@@ -76,17 +85,22 @@ namespace CUCharacterLib
         {
             // Late frame: after game/update changes, enforce the generic mood profile (authority) and floor (all peers).
             CharacterVisuals.Tick();
+            CharacterAbilities.LateTick();
+            CharacterChip.RefreshHud();
             CharacterMedical.Tick();
             CharacterMood.Enforce();
         }
 
         private void OnDestroy()
         {
+            CharacterAbilities.Shutdown();
+            CharacterModules.Reset();
             CharacterVisuals.Reset();
             CharacterMedical.Reset();
             try
             {
                 _harmony?.UnpatchSelf();
+                CharacterChip.RestoreHud();
             }
             catch
             {

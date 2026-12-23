@@ -133,6 +133,9 @@ namespace CUCharacterLib
         /// (or null to keep it). Applied to Limb, TailScript and FacialExpression on local and remote bodies.
         /// </summary>
         public Func<string, Sprite> BodySpriteResolver;
+        /// <summary>Runs before name-based replacement. Return null to fall back to BodySpriteResolver.</summary>
+        public Func<Body, Limb, Sprite, Sprite> LimbSpriteResolver;
+        public CharacterPresentation Presentation;
 
         public LocalizedText MedicalDisplayName;
         // Local UI only. Both sprites are required. The provider retains ownership.

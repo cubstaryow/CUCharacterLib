@@ -52,6 +52,7 @@ namespace CUCharacterLib
             internal string Instance;
             internal CharacterUpdateContext Context;
             internal float Energy, Stamina, Blood, Oxygen, Brain, Trauma, Shock;
+            internal float Radiation, Venom, Sickness, Hearing, Wetness, InternalBleeding;
         }
 
         [HarmonyPrefix, HarmonyPriority(Priority.Last)]
@@ -77,6 +78,12 @@ namespace CUCharacterLib
             __state.Brain = __instance.brainHealth;
             __state.Trauma = __instance.traumaAmount;
             __state.Shock = __instance.shock;
+            __state.Radiation = __instance.radiationSickness;
+            __state.Venom = __instance.venomCurrent;
+            __state.Sickness = __instance.sicknessAmount;
+            __state.Hearing = __instance.hearingLoss;
+            __state.Wetness = __instance.wetness;
+            __state.InternalBleeding = __instance.internalBleeding;
         }
 
         [HarmonyPostfix, HarmonyPriority(Priority.First)]
@@ -107,6 +114,18 @@ namespace CUCharacterLib
                     __instance.traumaAmount = ScaleDelta(__state.Trauma, __instance.traumaAmount, profile.TraumaGainMultiplier, 100);
                 if (__instance.shock > __state.Shock)
                     __instance.shock = ScaleDelta(__state.Shock, __instance.shock, profile.ShockGainMultiplier, 100);
+                if (__instance.radiationSickness > __state.Radiation)
+                    __instance.radiationSickness = ScaleDelta(__state.Radiation, __instance.radiationSickness, profile.RadiationGainMultiplier, 100);
+                if (__instance.venomCurrent > __state.Venom)
+                    __instance.venomCurrent = ScaleDelta(__state.Venom, __instance.venomCurrent, profile.VenomGainMultiplier, 100);
+                if (__instance.sicknessAmount > __state.Sickness)
+                    __instance.sicknessAmount = ScaleDelta(__state.Sickness, __instance.sicknessAmount, profile.SicknessGainMultiplier, 100);
+                if (__instance.hearingLoss > __state.Hearing)
+                    __instance.hearingLoss = ScaleDelta(__state.Hearing, __instance.hearingLoss, profile.HearingGainMultiplier, 100);
+                if (__instance.wetness > __state.Wetness)
+                    __instance.wetness = ScaleDelta(__state.Wetness, __instance.wetness, profile.WetnessGainMultiplier, 100);
+                if (__instance.internalBleeding > __state.InternalBleeding)
+                    __instance.internalBleeding = ScaleDelta(__state.InternalBleeding, __instance.internalBleeding, profile.InternalBleedingGainMultiplier, 100);
                 CharacterRecovery.ApplyOnAuthority(__instance, profile, ctx.DeltaTime);
                 CharacterEffects.Advance(__instance, identity, ctx.DeltaTime);
             }

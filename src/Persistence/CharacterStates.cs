@@ -66,6 +66,15 @@ namespace CUCharacterLib
 
         internal static IEnumerable<string> GetKnownCharacterIds() => Declared.Keys;
 
+        // Internal scalar read for frequent HUD queries. Never expose the stored token.
+        internal static int ReadChipMode(Body body)
+        {
+            if (Bags.TryGetValue(body, out var bag) && bag.Values.TryGetValue(CharacterChip.StateKey, out var token)
+                && token is JValue scalar && scalar.Value is long mode && mode >= 0 && mode <= 2)
+                return (int)mode;
+            return -1;
+        }
+
         public static bool TryGet(Body body, string key, out JToken value)
         {
             value = null;

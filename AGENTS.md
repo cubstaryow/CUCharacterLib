@@ -1,6 +1,6 @@
 # CUCharacterLib 维护说明
 
-本目录是独立外部库（不属于 DDEN 内部模块），不强制引用 `DDEN.Shared`。保持程序集/插件名 `CUCharacterLib`、GUID **`net.cucharacterlib`**、版本 **0.4.4**、公开 API 代际 `CharacterRegistry.ApiVersion = 1`；兼容性要求见 [API 文档](docs/cucharacterlib-api.md)。
+本目录是独立外部库（不属于 DDEN 内部模块），不强制引用 `DDEN.Shared`。保持程序集/插件名 `CUCharacterLib`、GUID **`net.cucharacterlib`**、版本 **0.5.0**、公开 API 代际 `CharacterRegistry.ApiVersion = 1`；兼容性要求见 [API 文档](docs/cucharacterlib-api.md)。
 
 ## 文件入口
 

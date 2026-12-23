@@ -97,20 +97,30 @@ namespace CUCharacterLib
         {
             if (body == null || definition == null) return;
             Detach(body);
-            if (!Registrations.TryGetValue(definition.Id ?? string.Empty, out var list) || list.Count == 0) return;
             var runtime = new Runtime { Body = body, CharacterId = definition.Id };
-            foreach (var entry in list)
+            foreach (var module in CharacterModules.Begin())
+                AttachOne(module.Id, module, null);
+            if (Registrations.TryGetValue(definition.Id ?? string.Empty, out var list))
+                foreach (var entry in list) AttachOne(entry.Id, null, entry.Factory);
+
+            void AttachOne(string id, ICharacterModule module, Func<CharacterAbility> factory)
             {
+                CharacterAbility ability = null;
                 try
                 {
-                    var ability = entry.Factory();
-                    if (ability == null) continue;
+                    ability = module != null ? module.Create(definition, body) : factory();
+                    if (ability == null) return;
                     ability.OnAttached(body);
-                    runtime.Instances.Add(new KeyValuePair<string, CharacterAbility>(entry.Id, ability));
+                    runtime.Instances.Add(new KeyValuePair<string, CharacterAbility>(id, ability));
                     if (ability is CharacterBodyAbility callback)
-                        runtime.BodyCallbacks.Add(new KeyValuePair<string, CharacterBodyAbility>(entry.Id, callback));
+                        runtime.BodyCallbacks.Add(new KeyValuePair<string, CharacterBodyAbility>(id, callback));
                 }
-                catch (Exception ex) { LogOnce("attach-" + definition.Id + "-" + entry.Id, "ability '" + entry.Id + "' OnAttached failed: " + ex.GetBaseException().Message); }
+                catch (Exception ex)
+                {
+                    try { ability?.OnDetached(body); }
+                    catch (Exception cleanup) { LogOnce("cleanup-" + id, cleanup.Message); }
+                    LogOnce("attach-" + definition.Id + "-" + id, "attach failed for " + id + ": " + ex.GetBaseException().Message);
+                }
             }
             if (runtime.Instances.Count == 0) return;
             ByBody.Remove(body);
@@ -121,8 +131,7 @@ namespace CUCharacterLib
 
         internal static void Detach(Body body)
         {
-            if (body == null) return;
-            if (!ByBody.TryGetValue(body, out var runtime)) return;
+            if (ReferenceEquals(body, null) || !ByBody.TryGetValue(body, out var runtime)) return;
             ByBody.Remove(body);
             Active.Remove(runtime);
             for (int i = runtime.Instances.Count - 1; i >= 0; i--)
@@ -191,6 +200,7 @@ namespace CUCharacterLib
             CharacterRuntime.TryGetLocalBody(out var localBody);
             for (int i = Active.Count - 1; i >= 0; i--)
             {
+                if (i >= Active.Count) continue;
                 var runtime = Active[i];
                 var body = runtime.Body;
                 if (body == null || !CharacterRuntime.Is(body, runtime.CharacterId))
@@ -212,6 +222,28 @@ namespace CUCharacterLib
                     catch (Exception ex) { LogOnce("tick-" + runtime.CharacterId + "-" + pair.Key, "ability '" + pair.Key + "' Tick failed: " + ex.GetBaseException().Message); }
                 }
             }
+        }
+
+        internal static void LateTick()
+        {
+            for (int i = Active.Count - 1; i >= 0; --i)
+            {
+                if (i >= Active.Count) continue;
+                var runtime = Active[i];
+                if (runtime.Body == null || !runtime.Body.isActiveAndEnabled) continue;
+                for (int j = 0; j < runtime.Instances.Count; j++)
+                {
+                    var pair = runtime.Instances[j];
+                    if (!(pair.Value is ICharacterPresentation visual)) continue;
+                    try { visual.LateTick(runtime.Body, Time.deltaTime); }
+                    catch (Exception ex) { LogOnce("visual-" + pair.Key, pair.Key + ": " + ex.Message); }
+                }
+            }
+        }
+
+        internal static void Shutdown()
+        {
+            while (Active.Count > 0) Detach(Active[Active.Count - 1].Body);
         }
 
         private static void LogOnce(string key, string message)

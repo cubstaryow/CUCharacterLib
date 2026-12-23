@@ -19,8 +19,24 @@ namespace CUCharacterLib
             return Mathf.Min(10f, CharacterModifiers.SafeFactor(factor, 0, 10) / (scale > 0 ? scale : 1f));
         }
 
+        private static void Override(ref bool field, ref bool? original, bool? value)
+        {
+            if (value.HasValue)
+            {
+                original ??= field;
+                field = value.Value;
+            }
+            else if (original.HasValue)
+            {
+                field = original.Value;
+                original = null;
+            }
+        }
+
         internal static void Apply(Body body, CharacterIdentity identity, CharacterModifierProfile profile)
         {
+            Override(ref body.hasFur, ref identity.OriginalFur, profile?.HasFur);
+            Override(ref body.hasGills, ref identity.OriginalGills, profile?.HasGills);
             float scale = CapacityScale(profile);
             if (scale > 0)
             {

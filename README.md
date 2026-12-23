@@ -4,7 +4,7 @@
 
 《未知伤亡》（Casualties: Unknown）的自定义角色开发库。角色作者提供角色定义、素材和玩法，库负责选角界面、身份存档、联机同步和读档恢复。
 
-**0.4.4 · API v1 · 实验性**　[English](README_EN.md) · [开发指南与 API](docs/cucharacterlib-api.md) · [更新记录](CHANGELOG.md) · [MPL-2.0](LICENSE)
+**0.5.0 · API v1 · 实验性**　[English](README_EN.md) · [开发指南与 API](docs/cucharacterlib-api.md) · [更新记录](CHANGELOG.md) · [MPL-2.0](LICENSE)
 
 ## 安装
 

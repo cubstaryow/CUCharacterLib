@@ -83,6 +83,20 @@ namespace CUCharacterLib
         /// Comments, desensitisation, drops and animations still run; Body.charType is never modified.
         /// </summary>
         public bool CorpsePenaltyImmunity = false;
+
+        // Null preserves the template. Net gain multipliers apply only inside the authority's Body.Update.
+        public bool? HasFur, HasGills, CanRead;
+        public bool AllowChipSelfDestruct = true;
+        /// <summary>Only used when self-destruct is disabled. Enables personal instruments even in unchipped runs.</summary>
+        public bool KeepChipFunctions;
+        public float InsulationBonus;
+        public float ClottingSpeedMultiplier = 1f;
+        public float RadiationGainMultiplier = 1f;
+        public float VenomGainMultiplier = 1f;
+        public float SicknessGainMultiplier = 1f;
+        public float HearingGainMultiplier = 1f;
+        public float WetnessGainMultiplier = 1f;
+        public float InternalBleedingGainMultiplier = 1f;
     }
 
     /// <summary>Optional per-character Talker bubble style. FontSize &lt;= 0 keeps the prefab's size.</summary>

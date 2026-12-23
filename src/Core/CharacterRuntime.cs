@@ -401,7 +401,7 @@ namespace CUCharacterLib
         internal static void ApplyBodySprites(CharacterDefinition definition, Body body, CharacterIdentity identity)
         {
             var resolver = definition != null ? definition.BodySpriteResolver : null;
-            if (resolver == null || body == null || identity == null) return;
+            if ((resolver == null && definition?.LimbSpriteResolver == null) || body == null || identity == null) return;
             try
             {
                 foreach (var limb in body.GetComponentsInChildren<Limb>(true))
@@ -409,13 +409,15 @@ namespace CUCharacterLib
                     if (limb == null || limb.GetComponentInParent<Item>() != null) continue;
                     var renderer = limb.GetComponent<SpriteRenderer>();
                     if (renderer == null) continue;
-                    var replacement = ResolveSprite(resolver, renderer.sprite);
+                    var replacement = definition.LimbSpriteResolver?.Invoke(body, limb, renderer.sprite);
+                    if (replacement == null && resolver != null) replacement = ResolveSprite(resolver, renderer.sprite);
                     if (replacement != null && !ReferenceEquals(renderer.sprite, replacement))
                     {
                         RememberSprite(identity, renderer);
                         renderer.sprite = replacement;
                     }
                 }
+                if (resolver == null) return;
                 foreach (var tail in body.GetComponentsInChildren<TailScript>(true))
                 {
                     if (tail == null || tail.GetComponentInParent<Item>() != null) continue;

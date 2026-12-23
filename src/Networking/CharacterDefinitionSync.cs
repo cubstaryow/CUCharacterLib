@@ -125,6 +125,8 @@ namespace CUCharacterLib
         {
             foreach (var body in CharacterIdentity.SnapshotActiveBodies(id))
             {
+                if (CharacterIdentity.TryGetActive(body, out var identity))
+                    CharacterVitals.Apply(body, identity, CharacterModifiers.Get(body));
                 CharacterMood.Reset(body);
                 CharacterMood.Track(body);
             }
@@ -138,7 +140,7 @@ namespace CUCharacterLib
             {
                 var value = data[field.Name];
                 if (value == null) continue;
-                if (field.FieldType == typeof(bool) && value.Type == JTokenType.Boolean)
+                if ((field.FieldType == typeof(bool) || field.FieldType == typeof(bool?)) && value.Type == JTokenType.Boolean)
                     field.SetValue(profile, value.Value<bool>());
                 if (field.FieldType == typeof(float) && (value.Type == JTokenType.Float || value.Type == JTokenType.Integer))
                 {

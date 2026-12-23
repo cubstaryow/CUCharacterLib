@@ -40,6 +40,7 @@ namespace CUCharacterLib
         {
             internal readonly List<CharacterEffect> Entries = new List<CharacterEffect>();
             internal CharacterModifierProfile Cached, Source;
+            internal float ReceivedAt;
         }
 
         private static bool Valid(CharacterEffect e) => e != null && !string.IsNullOrWhiteSpace(e.Id) &&
@@ -185,7 +186,7 @@ namespace CUCharacterLib
                 {
                     var e = token.ToObject<CharacterEffect>();
                     if (!Valid(e)) continue;
-                    var set = identity.Effects ??= new Set();
+                    var set = identity.Effects ??= new Set { ReceivedAt = Time.time };
                     set.Entries.Add(e);
                     if (set.Entries.Count >= Limit) break;
                 }

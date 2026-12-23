@@ -128,22 +128,38 @@ namespace CUCharacterLib
             CharacterLibPlugin.Log?.LogInfo("[CUCharacterLib] vanilla character selected (#" + chr + "); custom selection cleared.");
         }
 
+        internal static void OnRosterSelection(PreRunScript menu)
+        {
+            if (menu == _menu && !_suppressVanillaClear && !string.IsNullOrEmpty(SelectedId))
+                ClearCustomSelection();
+        }
+
         internal static void Select(PreRunScript pr, CharacterDefinition definition)
         {
             if (pr == null || definition == null) return;
             if (!CharacterRegistry.TryGetTemplate(definition, out int template)) return;
 
+            string previous = SelectedId, previousLocal = CharacterSession.LocalId;
             SelectedId = definition.Id;
             CharacterSession.LocalId = definition.Id;
             _menu = pr;
             _suppressVanillaClear = true;
             try
             {
-                pr.SelectCharacter(template);
+                if (!RaceFrameworkMenu.Select(pr, template))
+                {
+                    SelectedId = previous;
+                    CharacterSession.LocalId = previousLocal;
+                    RefreshUi();
+                    return;
+                }
             }
             catch (Exception ex)
             {
+                SelectedId = previous;
+                CharacterSession.LocalId = previousLocal;
                 CharacterLibPlugin.Log?.LogWarning("[CUCharacterLib] SelectCharacter failed: " + ex.Message);
+                return;
             }
             finally
             {
