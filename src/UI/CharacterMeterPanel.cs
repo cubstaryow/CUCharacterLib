@@ -129,7 +129,12 @@ namespace CUCharacterLib
         {
             var skill = row.Skill;
             bool visible = skill.Visible?.Invoke(body) ?? true;
-            float seconds = visible ? skill.ExternalRemaining?.Invoke(body) ?? CharacterEffects.Remaining(body, skill.Key) : 0;
+            float seconds = 0;
+            if (visible)
+            {
+                if (skill.ExternalRemaining == null) seconds = CharacterEffects.Remaining(body, skill.Key);
+                else if (!CooldownSync.TryRemaining(body, skill, out seconds)) seconds = skill.ExternalRemaining(body);
+            }
             visible &= !float.IsNaN(seconds) && !float.IsInfinity(seconds) && seconds >= 0;
             if (row.Root.gameObject.activeSelf != visible) row.Root.gameObject.SetActive(visible);
             if (!visible) return false;

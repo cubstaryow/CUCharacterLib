@@ -108,13 +108,15 @@ namespace CUCharacterLib
                 {
                     try
                     {
-                        MultiplayerBridge.SendToClient(clientId, Channel, new JObject
+                        var packet = new JObject
                         {
                             ["characterId"] = characterId,
                             ["instance"] = Instance(body),
                             ["key"] = key,
                             ["value"] = bag.Values[key].DeepClone()
-                        });
+                        };
+                        CooldownSync.Attach(body, characterId, packet);
+                        MultiplayerBridge.SendToClient(clientId, Channel, packet);
                     }
                     catch (Exception ex)
                     {
@@ -132,7 +134,13 @@ namespace CUCharacterLib
             if (CharacterRuntime.IsMultiplayerActive && CharacterRuntime.TryGetId(body, out var characterId) &&
                 CharacterRuntime.TryGetClientIdForBody(body, out var clientId) && clientId != 0)
             {
-                try { MultiplayerBridge.SendToClient(clientId, Channel, new JObject { ["characterId"] = characterId, ["instance"] = Instance(body), ["key"] = key.Trim(), ["removed"] = true }); } catch { }
+                try
+                {
+                    var packet = new JObject { ["characterId"] = characterId, ["instance"] = Instance(body), ["key"] = key.Trim(), ["removed"] = true };
+                    CooldownSync.Attach(body, characterId, packet);
+                    MultiplayerBridge.SendToClient(clientId, Channel, packet);
+                }
+                catch { }
             }
             return true;
         }
@@ -142,6 +150,7 @@ namespace CUCharacterLib
             if (body == null) return;
             if (CharacterIdentity.TryGetActive(body, out var identity)) identity.Effects = null;
             Bags.Remove(body);
+            CooldownSync.Clear(body);
             SyncRequested.Remove(body);
         }
 
@@ -149,11 +158,14 @@ namespace CUCharacterLib
         internal static void ResetSessionSync()
         {
             SyncRequested = new ConditionalWeakTable<Body, SyncMarker>();
+            CooldownSync.Reset();
         }
 
         internal static void InvalidateSnapshot(Body body)
         {
-            if (body != null) SyncRequested.Remove(body);
+            if (body == null) return;
+            SyncRequested.Remove(body);
+            CooldownSync.Clear(body);
         }
 
         internal static JObject CaptureForSave(Body body, bool network = false)
@@ -196,6 +208,7 @@ namespace CUCharacterLib
             // A delayed full snapshot must not undo a newer push or resurrect a deleted key.
             if (SyncRequested.TryGetValue(body, out var pending) && !pending.Complete)
                 (pending.Changed ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(key);
+            CooldownSync.Receive(body, characterId, payload);
             if (key == CharacterEffects.StateKey) CharacterEffects.Restore(body, payload["value"]);
             if (payload.Value<bool?>("removed") == true)
             {
@@ -234,7 +247,9 @@ namespace CUCharacterLib
                 if (!CharacterRuntime.TryGetId(body, out var id) ||
                     (!string.IsNullOrEmpty(requested) && !string.Equals(requested, id, StringComparison.OrdinalIgnoreCase)))
                     return new JObject { ["ok"] = false, ["reason"] = "character-not-ready" };
-                return new JObject { ["ok"] = true, ["characterId"] = id, ["instance"] = Instance(body), ["states"] = CaptureForSave(body, network: true) ?? new JObject() };
+                var reply = new JObject { ["ok"] = true, ["characterId"] = id, ["instance"] = Instance(body), ["states"] = CaptureForSave(body, network: true) ?? new JObject() };
+                CooldownSync.Attach(body, id, reply);
+                return reply;
             }
             catch (Exception ex)
             {
@@ -283,6 +298,9 @@ namespace CUCharacterLib
                             bag.Values[property.Name] = property.Value.DeepClone();
                     bag.Values.TryGetValue(CharacterEffects.StateKey, out var effects);
                     CharacterEffects.Restore(localBody, effects);
+                    // Each push carries a fresh set of external timers. An older
+                    // in-flight snapshot must not rewind them.
+                    if (marker.Changed == null) CooldownSync.Receive(localBody, requestedId, reply);
                     marker.Complete = true;
                     marker.Changed = null;
                     CharacterAbilities.NotifyRestored(localBody);

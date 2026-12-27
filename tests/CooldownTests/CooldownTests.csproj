@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../CUCharacterLib.csproj" ReferenceOutputAssembly="false" />
+    <Reference Remove="@(Reference)" />
+    <Reference Include="Newtonsoft.Json" HintPath="$(ManagedDir)/Newtonsoft.Json.dll" Private="true" />
+    <Compile Include="../../src/Persistence/CharacterStates.cs" Link="CharacterStates.cs" />
+    <Compile Include="../../src/UI/CooldownSync.cs" Link="CooldownSync.cs" />
+    <Compile Include="../../src/UI/CooldownDisplay.cs" Link="CooldownDisplay.cs" />
+  </ItemGroup>
+</Project>
