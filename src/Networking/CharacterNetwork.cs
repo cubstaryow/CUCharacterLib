@@ -281,6 +281,7 @@ namespace CUCharacterLib
             PendingRestoredBodies.Clear();
             CharacterStates.ResetSessionSync();
             CharacterRegistry.EndRemoteSession();
+            CharacterSaveCompat.ClearParkedSession();
             _lastSentLocal = null;
             _explicitClear = false;
             _hostAnnounced = false;
@@ -339,7 +340,13 @@ namespace CUCharacterLib
                     if (!TryGetClientId(body, out clientId)) continue;
                     ActiveClients.Add(clientId);
                     string id = CharacterRuntime.GetIdentityId(body);
+                    if (string.IsNullOrEmpty(id))
+                    {
+                        CharacterSaveCompat.TryResumeParkedBody(body);
+                        id = CharacterRuntime.GetIdentityId(body);
+                    }
                     if (string.IsNullOrEmpty(id)) continue;
+                    CharacterSaveCompat.RememberActiveBody(body);
 
                     string existing;
                     if (Assignments.TryGetValue(clientId, out existing) && string.Equals(existing, id, StringComparison.Ordinal)) continue;
@@ -419,6 +426,8 @@ namespace CUCharacterLib
                 id = string.Empty;
             }
             PendingChoices.Remove(sender);
+            if (id.Length == 0 && explicitClear && TryGetBody(sender, out var clearedBody))
+                CharacterSaveCompat.ForgetParkedBody(clearedBody);
             if (id.Length > 0 && (payload as JObject)?["menuChoice"]?.Type == JTokenType.Boolean &&
                 payload.Value<bool>("menuChoice")) PendingChoices[sender] = id;
             Assignments[sender] = id;
@@ -431,6 +440,8 @@ namespace CUCharacterLib
         private static JToken OnHelloFromClient(uint sender, JToken payload)
         {
             if (!MultiplayerBridge.IsServer) return new JObject { ["ok"] = false };
+            if (TryGetBody(sender, out var senderBody) && !CharacterRuntime.TryGetId(senderBody, out _))
+                CharacterSaveCompat.TryResumeParkedBody(senderBody);
             ProcessPendingRestoredBodies();
             if ((payload as JObject)?.Value<bool?>("ownerOnly") == true)
             {
@@ -583,6 +594,11 @@ namespace CUCharacterLib
                 Warn("TryGetBodyFromClientId failed: " + ex.GetBaseException().Message);
             }
             return false;
+        }
+
+        internal static bool HasPendingMenuChoiceForBody(Body body)
+        {
+            return body != null && TryGetClientId(body, out var cid) && PendingChoices.ContainsKey(cid);
         }
 
         internal static bool TryResolveBody(uint clientId, out Body body)

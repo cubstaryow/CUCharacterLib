@@ -6,7 +6,8 @@ namespace CUCharacterLib
     /// <summary>
     /// Generic happiness guard driven by CharacterModifierProfile.MoodFloor / NegativeMoodLossMultiplier /
     /// OrdinaryMoodGainMultiplier. The authority peer softens ordinary positive gains and negative losses
-    /// once per late frame; every peer clamps the configured floor. Extensions explicitly whitelist intended
+    /// and clamps the configured floor once per late frame; non-authority clients only track baseline so
+    /// server-synced happiness is never overwritten locally. Extensions explicitly whitelist intended
     /// positive changes with AllowGain (e.g. a food or kill reward) so those survive in full.
     /// Bodies are tracked only when their profile tunes mood; neutral characters pay no per-frame cost.
     /// </summary>
@@ -89,10 +90,18 @@ namespace CUCharacterLib
                 }
                 float floor = CharacterModifiers.SafeMoodFloor(profile.MoodFloor);
                 var state = State(body);
-                if (!authority || !state.HasBaseline)
+                if (!authority)
+                {
+                    // Happiness is server-authoritative in Together. Clamping locally on clients
+                    // fights incoming health sync packets and triggers MoodChangeSounds repeatedly.
+                    state.Baseline = body.happiness;
+                    state.AllowedGain = 0f;
+                    state.HasBaseline = true;
+                    continue;
+                }
+                if (!state.HasBaseline)
                 {
                     if (body.happiness < floor) body.happiness = floor;
-                    // Keep a current baseline if this peer later takes authority.
                     state.Baseline = body.happiness;
                     state.AllowedGain = 0f;
                     state.HasBaseline = true;

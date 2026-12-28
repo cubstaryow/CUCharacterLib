@@ -72,6 +72,7 @@ namespace CUCharacterLib
         {
             SelectedId = null;
             CharacterSession.Clear();
+            CharacterSaveCompat.ClearParkedSession();
             _menu = null;
             _charSelect = null;
             _entryObject = null;

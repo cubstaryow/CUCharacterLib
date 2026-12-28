@@ -177,6 +177,7 @@ namespace CUCharacterLib
                 if (wrapped == null)
                 {
                     CharacterSaveProvider.ForgetMissing(body);
+                    ForgetParkedBody(body);
                     // Matching skills are not evidence of a saved character selection.
                     if (CharacterRuntime.TryGetId(body, out _)) CharacterRuntime.Clear(body);
                     if (CharacterSaveProvider.IsLocalBody(body)) CharacterSession.Clear();

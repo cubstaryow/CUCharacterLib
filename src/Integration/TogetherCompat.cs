@@ -51,6 +51,10 @@ namespace CUCharacterLib
         private static FieldInfo _localPlayerField;
         private static PropertyInfo _localPlayerProp;
         private static MethodInfo _playerForBody;
+        private static MethodInfo _playerGetPersistentId;
+        private static FieldInfo _playerBodyField;
+        private static PropertyInfo _playerBodyProp;
+        private static MethodInfo _playerOnDestroyMethod;
 
         private static Type _netBodyType;
         private static PropertyInfo _syncBodyProp;
@@ -64,6 +68,7 @@ namespace CUCharacterLib
 
         private static readonly HashSet<int> PatchedWriteHooks = new HashSet<int>();
         private static readonly HashSet<int> PatchedDisconnectHooks = new HashSet<int>();
+        private static readonly HashSet<int> PatchedPlayerDisconnectHooks = new HashSet<int>();
 
         [ThreadStatic]
         private static Stack<string> _loadRunStack;
@@ -255,6 +260,12 @@ namespace CUCharacterLib
                 _localPlayerField = _scavPlayerType.GetField("LocalPlayer", All);
                 _localPlayerProp = _scavPlayerType.GetProperty("LocalPlayer", All);
                 _playerForBody = FindMethod(_scavPlayerType, "GetPlayerFromBody", typeof(Body));
+                _playerGetPersistentId = FindMethod(_scavPlayerType, "GetPersistentId");
+                var bodyField = _scavPlayerType.GetField("body", All);
+                if (bodyField != null && bodyField.FieldType == typeof(Body)) _playerBodyField = bodyField;
+                var bodyProp = _scavPlayerType.GetProperty("body", All);
+                if (bodyProp != null && bodyProp.PropertyType == typeof(Body)) _playerBodyProp = bodyProp;
+                _playerOnDestroyMethod = FindMethod(_scavPlayerType, "OnDestroy");
                 if (_savesystemPatchType != null)
                 {
                     _resolvePlayerFile = FindMethod(_savesystemPatchType, "ResolvePlayerFile", _scavPlayerType);
@@ -329,6 +340,74 @@ namespace CUCharacterLib
                     harmony.Patch(_stateApplyMethod, prefix: new HarmonyMethod(resumePrefix));
                 PatchedDisconnectHooks.Add(key);
                 return true;
+            }
+        }
+
+        internal static bool TryInstallPlayerDisconnectHook(Harmony harmony, MethodInfo onDestroyPrefix)
+        {
+            if (harmony == null || onDestroyPrefix == null || EnsureAssemblyResolved() == null || _playerOnDestroyMethod == null)
+                return false;
+            lock (InitLock)
+            {
+                int key = onDestroyPrefix.MetadataToken ^ (harmony.Id?.GetHashCode() ?? 0);
+                if (PatchedPlayerDisconnectHooks.Contains(key)) return true;
+                harmony.Patch(_playerOnDestroyMethod, prefix: new HarmonyMethod(onDestroyPrefix) { priority = Priority.First });
+                PatchedPlayerDisconnectHooks.Add(key);
+                return true;
+            }
+        }
+
+        internal static bool TryGetPersistentId(Body body, out string persistentId)
+        {
+            persistentId = null;
+            if (body == null || EnsureAssemblyResolved() == null || _playerForBody == null || _playerGetPersistentId == null)
+                return false;
+            try
+            {
+                var playerObject = _playerForBody.Invoke(null, new object[] { body });
+                return TryGetPersistentIdFromPlayer(playerObject, out persistentId);
+            }
+            catch
+            {
+                persistentId = null;
+                return false;
+            }
+        }
+
+        internal static bool TryGetPersistentIdFromPlayer(object scavPlayer, out string persistentId)
+        {
+            persistentId = null;
+            if (scavPlayer == null || EnsureAssemblyResolved() == null || _playerGetPersistentId == null)
+                return false;
+            try
+            {
+                persistentId = _playerGetPersistentId.Invoke(scavPlayer, null) as string;
+                return !string.IsNullOrEmpty(persistentId);
+            }
+            catch
+            {
+                persistentId = null;
+                return false;
+            }
+        }
+
+        internal static bool TryGetPlayerBody(object scavPlayer, out Body body)
+        {
+            body = null;
+            if (scavPlayer == null || EnsureAssemblyResolved() == null)
+                return false;
+            try
+            {
+                if (_playerBodyField != null)
+                    body = _playerBodyField.GetValue(scavPlayer) as Body;
+                else if (_playerBodyProp != null && _playerBodyProp.CanRead)
+                    body = _playerBodyProp.GetValue(scavPlayer, null) as Body;
+                return body != null;
+            }
+            catch
+            {
+                body = null;
+                return false;
             }
         }
 

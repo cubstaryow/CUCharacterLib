@@ -16,6 +16,11 @@ namespace CUCharacterLib
         // and belongs to exactly one disconnect snapshot. Never write into Together's dictionary.
         private static readonly ConditionalWeakTable<Dictionary<string, string>, JObject> Parked =
             new ConditionalWeakTable<Dictionary<string, string>, JObject>();
+        // Server-side reconnect cache keyed by Together persistent ID. Survives layer/scene reloads
+        // and works even before any save slot is armed (SlotArmed == false) or SavePlayerState is disabled.
+        private static readonly Dictionary<string, JObject> ParkedByPersistentId =
+            new Dictionary<string, JObject>(StringComparer.Ordinal);
+        private static bool _bodyStartPatched;
         private const string RebuildCommand = "cuchar_rebuild";
         private const string RebuildChannel = "cucharacterlib.rebuild.v1";
         private static bool _rebuildInstalled;
@@ -30,11 +35,108 @@ namespace CUCharacterLib
 
             var park = typeof(CharacterSaveCompat).GetMethod(nameof(ParkCharacter), BindingFlags.NonPublic | BindingFlags.Static);
             var resume = typeof(CharacterSaveCompat).GetMethod(nameof(ResumeCharacter), BindingFlags.NonPublic | BindingFlags.Static);
-            if (!TogetherCompat.TryInstallDisconnectHooks(harmony, park, resume))
+            bool structHooks = TogetherCompat.TryInstallDisconnectHooks(harmony, park, resume);
+            if (!structHooks) Warn("Together PlayerSavedState reconnect snapshot unavailable.");
+
+            var onPlayerDestroy = typeof(CharacterSaveCompat).GetMethod(nameof(OnScavPlayerDestroyPrefix), BindingFlags.NonPublic | BindingFlags.Static);
+            bool playerHook = TogetherCompat.TryInstallPlayerDisconnectHook(harmony, onPlayerDestroy);
+            if (!playerHook) Warn("Together ScavPlayer.OnDestroy reconnect hook unavailable.");
+
+            if (!_bodyStartPatched)
             {
-                Warn("Together reconnect snapshot unavailable.");
+                var bodyStart = typeof(Body).GetMethod("Start",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (bodyStart != null)
+                {
+                    var hm = new HarmonyMethod(typeof(CharacterSaveCompat), nameof(AfterBodyStart))
+                    {
+                        priority = Priority.Low,
+                        after = new[] { "CasualtiesMP" }
+                    };
+                    harmony.Patch(bodyStart, postfix: hm);
+                    _bodyStartPatched = true;
+                }
+                else
+                {
+                    Warn("Body.Start not found; reconnect resume will rely on network discovery.");
+                }
+            }
+            return structHooks || playerHook;
+        }
+
+        private static void OnScavPlayerDestroyPrefix(object __instance)
+        {
+            try
+            {
+                if (__instance == null || !MultiplayerBridge.IsServer) return;
+                if (!TogetherCompat.TryGetPersistentIdFromPlayer(__instance, out var pid)) return;
+                if (!TogetherCompat.TryGetPlayerBody(__instance, out var body) || body == null) return;
+                if (Provider.Capture(body) is JObject payload)
+                {
+                    ParkedByPersistentId[pid] = (JObject)payload.DeepClone();
+                    Log("parked character for persistent player '" + pid + "' on disconnect.");
+                }
+                else
+                {
+                    ParkedByPersistentId.Remove(pid);
+                }
+            }
+            catch (Exception ex) { Warn("park character (OnDestroy): " + ex.GetBaseException().Message); }
+        }
+
+        private static void AfterBodyStart(Body __instance)
+        {
+            try { TryResumeParkedBody(__instance); }
+            catch (Exception ex) { Warn("resume character (Body.Start): " + ex.GetBaseException().Message); }
+        }
+
+        internal static void RememberActiveBody(Body body)
+        {
+            try
+            {
+                if (body == null || !MultiplayerBridge.IsServer) return;
+                if (!TogetherCompat.TryGetPersistentId(body, out var pid)) return;
+                if (Provider.Capture(body) is JObject payload)
+                    ParkedByPersistentId[pid] = (JObject)payload.DeepClone();
+            }
+            catch { }
+        }
+
+        internal static void ForgetParkedBody(Body body)
+        {
+            try
+            {
+                if (body == null || !MultiplayerBridge.IsServer) return;
+                if (TogetherCompat.TryGetPersistentId(body, out var pid))
+                    ParkedByPersistentId.Remove(pid);
+            }
+            catch { }
+        }
+
+        internal static void ClearParkedSession()
+        {
+            ParkedByPersistentId.Clear();
+        }
+
+        internal static bool TryResumeParkedBody(Body body, bool consume = true)
+        {
+            if (body == null || !MultiplayerBridge.IsServer || IsLoadingPlayer || CharacterBoundItems.Loading)
+                return false;
+            if (CharacterRuntime.TryGetId(body, out _)) return false;
+            if (!TogetherCompat.TryGetPersistentId(body, out var pid)) return false;
+            if (!ParkedByPersistentId.TryGetValue(pid, out var payload) || payload == null) return false;
+            if (CharacterNetwork.HasPendingMenuChoiceForBody(body))
+            {
+                if (consume) ParkedByPersistentId.Remove(pid);
                 return false;
             }
+            if (!RestoreRecorded(body, (JObject)payload.DeepClone(), out var message, reconnect: true))
+            {
+                Warn(message);
+                return false;
+            }
+            if (consume) ParkedByPersistentId.Remove(pid);
+            Log("resumed character for persistent player '" + pid + "' from server memory snapshot.");
             return true;
         }
 
@@ -43,7 +145,12 @@ namespace CUCharacterLib
             try
             {
                 if (___MindMemory == null || !MultiplayerBridge.IsServer) return;
-                if (Provider.Capture(__0) is JObject payload) Parked.Add(___MindMemory, payload);
+                if (Provider.Capture(__0) is JObject payload)
+                {
+                    Parked.Add(___MindMemory, payload);
+                    if (TogetherCompat.TryGetPersistentId(__0, out var pid))
+                        ParkedByPersistentId[pid] = (JObject)payload.DeepClone();
+                }
             }
             catch (Exception ex) { Warn("park character: " + ex.GetBaseException().Message); }
         }
@@ -52,10 +159,17 @@ namespace CUCharacterLib
         {
             try
             {
-                if (___MindMemory == null || !MultiplayerBridge.IsServer || !Parked.TryGetValue(___MindMemory, out var payload)) return;
-                Parked.Remove(___MindMemory);
-                if (!RestoreRecorded(__0, payload, out var message, reconnect: true)) Warn(message);
-                else Log("resumed character from Together disconnect snapshot.");
+                if (!MultiplayerBridge.IsServer) return;
+                if (___MindMemory != null && Parked.TryGetValue(___MindMemory, out var payload))
+                {
+                    Parked.Remove(___MindMemory);
+                    if (TogetherCompat.TryGetPersistentId(__0, out var pid))
+                        ParkedByPersistentId.Remove(pid);
+                    if (!RestoreRecorded(__0, payload, out var message, reconnect: true)) Warn(message);
+                    else Log("resumed character from Together disconnect snapshot.");
+                    return;
+                }
+                TryResumeParkedBody(__0);
             }
             catch (Exception ex) { Warn("resume character: " + ex.GetBaseException().Message); }
         }
@@ -177,26 +291,52 @@ namespace CUCharacterLib
             float now = UnityEngine.Time.unscaledTime;
             if (now < limit.Next) return "请稍后再试。";
             limit.Next = now + 5f;
-            JObject payload;
+            JObject payload = null;
+            string unavailableMessage = null;
             const string unavailable = "当前没有可读取的有效玩家存档，未重建。请等待自动存档或手动存档成功。";
             try
             {
-                if (IsFlatSlotActive() && !TogetherCompat.SlotArmed) return unavailable;
-                if (!TogetherCompat.TryGetPlayerSavePath(body, out var path) || string.IsNullOrEmpty(path) || !File.Exists(path)) return unavailable;
-                byte[] bytes = File.ReadAllBytes(path);
-                if (bytes.Length < 18 || bytes[0] != 0x1f || bytes[1] != 0x8b) return unavailable;
-                var root = JObject.Parse(SaveSystem.Unzip(bytes));
-                if (!(root["CUCoreLib"] is JObject ccl) || !(ccl["body"] is JObject savedBody) ||
-                    !(savedBody[ProviderKey] is JObject record) || record["version"]?.Type != JTokenType.Integer ||
-                    record.Value<int>("version") != Provider.GetVersion() || !(record["payload"] is JObject data))
-                    return "存档缺少兼容的角色库记录，未重建。";
-                payload = data;
+                if (IsFlatSlotActive() && !TogetherCompat.SlotArmed) unavailableMessage = unavailable;
+                else if (!TogetherCompat.TryGetPlayerSavePath(body, out var path) || string.IsNullOrEmpty(path) || !File.Exists(path)) unavailableMessage = unavailable;
+                else
+                {
+                    byte[] bytes = File.ReadAllBytes(path);
+                    if (bytes.Length < 18 || bytes[0] != 0x1f || bytes[1] != 0x8b) unavailableMessage = unavailable;
+                    else
+                    {
+                        var root = JObject.Parse(SaveSystem.Unzip(bytes));
+                        if (!(root["CUCoreLib"] is JObject ccl) || !(ccl["body"] is JObject savedBody) ||
+                            !(savedBody[ProviderKey] is JObject record) || record["version"]?.Type != JTokenType.Integer ||
+                            record.Value<int>("version") != Provider.GetVersion() || !(record["payload"] is JObject data))
+                            unavailableMessage = "存档缺少兼容的角色库记录，未重建。";
+                        else
+                            payload = data;
+                    }
+                }
             }
-            catch (IOException) { return unavailable; }
-            catch (InvalidDataException) { return unavailable; }
-            catch (UnauthorizedAccessException) { return unavailable; }
-            catch (Newtonsoft.Json.JsonException) { return unavailable; }
-            catch (Exception ex) { Warn("read identity: " + ex.GetType().Name); return unavailable; }
+            catch (IOException) { unavailableMessage = unavailable; }
+            catch (InvalidDataException) { unavailableMessage = unavailable; }
+            catch (UnauthorizedAccessException) { unavailableMessage = unavailable; }
+            catch (Newtonsoft.Json.JsonException) { unavailableMessage = unavailable; }
+            catch (Exception ex) { Warn("read identity: " + ex.GetType().Name); unavailableMessage = unavailable; }
+            if (payload == null)
+            {
+                if (TogetherCompat.TryGetPersistentId(body, out var pid) &&
+                    ParkedByPersistentId.TryGetValue(pid, out var parked) && parked != null)
+                {
+                    try
+                    {
+                        if (RestoreRecorded(body, (JObject)parked.DeepClone(), out var memMessage, reconnect: true))
+                        {
+                            ParkedByPersistentId.Remove(pid);
+                            return memMessage;
+                        }
+                        return memMessage;
+                    }
+                    catch (Exception ex) { Warn("rebuild (memory) failed: " + ex.GetType().Name); }
+                }
+                return unavailableMessage ?? unavailable;
+            }
             try
             {
                 RestoreRecorded(body, payload, out var message);
