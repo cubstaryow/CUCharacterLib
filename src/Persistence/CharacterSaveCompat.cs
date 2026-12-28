@@ -29,6 +29,10 @@ namespace CUCharacterLib
         private static bool _reconnectInstalled;
         private static bool _charSelectHooksPatched;
         private static bool _speciesRebuildHooksPatched;
+        private static bool _skinGuardPatched;
+
+        [ThreadStatic]
+        private static bool _reapplyingSkin;
 
         internal static void Install(Harmony harmony)
         {
@@ -60,6 +64,15 @@ namespace CUCharacterLib
                     var afterRebuild = typeof(CharacterSaveCompat).GetMethod(nameof(AfterTogetherSpeciesRebuilt),
                         System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
                     _speciesRebuildHooksPatched = TogetherCompat.TryInstallSpeciesRebuildHooks(harmony, afterRebuild, afterRebuild);
+                }
+
+                if (!_skinGuardPatched)
+                {
+                    var afterReset = typeof(CharacterSaveCompat).GetMethod(nameof(AfterTogetherBodySkinReset),
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                    var afterAnySkin = typeof(CharacterSaveCompat).GetMethod(nameof(AfterTogetherAnySkinApplied),
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                    _skinGuardPatched = TogetherCompat.TryInstallSkinGuardHooks(harmony, afterReset, afterAnySkin);
                 }
 
                 if (!_writeHookPatched)
@@ -242,6 +255,24 @@ namespace CUCharacterLib
         {
             try { CharacterNetwork.OnTogetherSpeciesRebuilt(); }
             catch (Exception ex) { Warn("AfterTogetherSpeciesRebuilt failed: " + ex.GetBaseException().Message); }
+        }
+
+        private static void AfterTogetherBodySkinReset(Body __0)
+        {
+            if (_reapplyingSkin || __0 == null) return;
+            _reapplyingSkin = true;
+            try { CharacterRuntime.ReapplyAppearance(__0); }
+            catch (Exception ex) { Warn("AfterTogetherBodySkinReset failed: " + ex.GetBaseException().Message); }
+            finally { _reapplyingSkin = false; }
+        }
+
+        private static void AfterTogetherAnySkinApplied()
+        {
+            if (_reapplyingSkin) return;
+            _reapplyingSkin = true;
+            try { CharacterRuntime.ReapplyAllActiveAppearances(); }
+            catch (Exception ex) { Warn("AfterTogetherAnySkinApplied failed: " + ex.GetBaseException().Message); }
+            finally { _reapplyingSkin = false; }
         }
 
         private static void Log(string message)

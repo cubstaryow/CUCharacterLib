@@ -380,8 +380,43 @@ namespace CUCharacterLib
             skills.INTGainMult = definition.Stats.IntelligenceGain;
         }
 
+        private static readonly List<Body> SkinReapplyBuffer = new List<Body>();
+
+        internal static bool HasCustomAppearance(CharacterDefinition definition)
+        {
+            if (definition == null) return false;
+            Color tint = definition.Tint;
+            return definition.BodySpriteResolver != null ||
+                definition.LimbSpriteResolver != null ||
+                !(tint.r == 1f && tint.g == 1f && tint.b == 1f && tint.a == 1f);
+        }
+
+        internal static void ReapplyAppearance(Body body)
+        {
+            if (body == null || !CharacterIdentity.TryGetActive(body, out var identity) ||
+                string.IsNullOrEmpty(identity.CharacterId) ||
+                !CharacterRegistry.TryGet(identity.CharacterId, out var definition))
+                return;
+            if (!HasCustomAppearance(definition)) return;
+            ApplyAppearance(definition, body, identity);
+        }
+
+        internal static void ReapplyAllActiveAppearances()
+        {
+            CharacterIdentity.CopyActiveBodies(SkinReapplyBuffer);
+            for (int i = 0; i < SkinReapplyBuffer.Count; i++)
+            {
+                ReapplyAppearance(SkinReapplyBuffer[i]);
+            }
+            SkinReapplyBuffer.Clear();
+        }
+
         private static void ApplyAppearance(CharacterDefinition definition, Body body, CharacterIdentity identity)
         {
+            if (HasCustomAppearance(definition))
+            {
+                TogetherCompat.DisableTogetherSkinReplacers(body);
+            }
             Color tint = definition.Tint;
             if (!(tint.r == 1f && tint.g == 1f && tint.b == 1f && tint.a == 1f))
             {

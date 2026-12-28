@@ -39,14 +39,19 @@ namespace CUCharacterLib
         private static bool _helloSent;
         private static Body _helloBody;
         private static int _ownerRetries;
-        private static bool _explicitClear;
+        // null = no outstanding choice. An empty string is an explicit return to vanilla.
+        private static string _pendingLocal;
+        private const int OwnerAttempts = 6;
+        private static bool _ownerReady;
+        private static readonly HashSet<uint> RestoredAssignments = new HashSet<uint>();
+        private static readonly Dictionary<uint, object> AssignmentOwners = new Dictionary<uint, object>();
+        private static readonly Dictionary<uint, object> ServerPlayers = new Dictionary<uint, object>();
         private static float _nextTick;
         private static float _nextLocalTick;
         private static float _nextHello;
         private static float _nextFailureLog;
         private static float _nextDiscovery;
         private static int _lastNetState = -1;
-        private static readonly HashSet<uint> ActiveClients = new HashSet<uint>();
         private static readonly List<uint> StaleClients = new List<uint>();
         private delegate bool ResolveLocal(out Body body);
         private static ResolveLocal _resolveLocal;
@@ -115,12 +120,11 @@ namespace CUCharacterLib
         internal static void NotifyLocalSelectionChanged(CharacterDefinition definition)
         {
             if (!IsRunning) return;
-            if (MultiplayerBridge.IsServer) _hostAnnounced = false;
-            else
-            {
-                _lastSentLocal = null;
-                _explicitClear = definition == null;
-            }
+            if (MultiplayerBridge.IsServer) { _hostAnnounced = false; return; }
+            _pendingLocal = definition?.Id ?? string.Empty;
+            _lastSentLocal = null;
+            _ownerRetries = OwnerAttempts;
+            _nextHello = 0;
         }
 
         internal static void NotifyBodyRestored(Body body)
@@ -173,6 +177,9 @@ namespace CUCharacterLib
                 bool isServer = MultiplayerBridge.IsServer;
                 if (isServer)
                 {
+                    // Together creates ScavPlayer before Body. Check session ownership *before*
+                    // applying any previous assignment, even when an ID was reused in one tick.
+                    PruneServerAssignments();
                     uint localClientId;
                     if (MultiplayerBridge.IsHost && localBody != null && TryGetClientId(localBody, out localClientId))
                     {
@@ -181,6 +188,7 @@ namespace CUCharacterLib
                             _hostAnnounced = true;
                             _lastHostId = localId;
                             Assignments[localClientId] = localId;
+                            RecordServerOwner(localClientId);
                             ApplyAssignment(localClientId, localId, applyStats: true, localBody);
                             BroadcastState(localClientId, localId);
                             Log("host announced character '" + localId + "' for client " + localClientId + ".");
@@ -200,50 +208,9 @@ namespace CUCharacterLib
                 }
                 else
                 {
-                    bool hasLocal = !string.IsNullOrEmpty(localId);
-                    bool needSend = hasLocal
-                        ? !string.Equals(_lastSentLocal, localId, StringComparison.Ordinal)
-                        : (_explicitClear && !string.Equals(_lastSentLocal, string.Empty, StringComparison.Ordinal));
-                    if (needSend)
-                    {
-                        if (SendSelectionToServer(localId, _explicitClear))
-                        {
-                            _lastSentLocal = localId;
-                            _explicitClear = false;
-                        }
-                    }
-
-                    // A lobby hello often precedes both player creation and checkpoint restoration.
-                    if (!ReferenceEquals(localBody, _helloBody))
-                    {
-                        _helloBody = localBody;
-                        _ownerRetries = localBody != null ? 4 : 0;
-                        _nextHello = now;
-                    }
-                    bool ownerPending = localBody != null && _ownerRetries > 0 &&
-                        (!CharacterIdentity.TryGetActive(localBody, out var localIdentity) ||
-                         string.IsNullOrEmpty(localIdentity.InstanceId));
-                    if ((!_helloSent || ownerPending) && MultiplayerBridge.IsConnected && now >= _nextHello)
-                    {
-                        bool ownerOnly = _helloSent;
-                        if (MultiplayerBridge.SendToServer(HelloChannel, new JObject { ["ownerOnly"] = ownerOnly }))
-                        {
-                            _helloSent = true;
-                            if (ownerPending) _ownerRetries--;
-                            _nextHello = now + 2f;
-                            Log("sent state request to host.");
-                        }
-                        else
-                        {
-                            _nextHello = Time.unscaledTime + 2f;
-                            LogSendFailure("hello");
-                        }
-                    }
-
                     foreach (var pair in SnapshotAssignments())
-                    {
                         ApplyAssignment(pair.Key, pair.Value, applyStats: false, localBody);
-                    }
+                    SyncLocalChoice(localBody, CharacterSession.LocalId ?? localId, now);
                     CharacterStates.MaybeRequestSync(localBody);
                 }
             }
@@ -251,6 +218,55 @@ namespace CUCharacterLib
             {
                 Warn("tick failed: " + ex);
             }
+        }
+
+        private static void SyncLocalChoice(Body localBody, string localId, float now)
+        {
+            if (!MultiplayerBridge.IsConnected) return;
+            if (!ReferenceEquals(localBody, _helloBody))
+            {
+                _helloBody = localBody;
+                _ownerReady = false;
+                _ownerRetries = OwnerAttempts;
+            }
+
+            // Send once in the lobby so Together can use the physical template. A successful
+            // SendToServer only means queued, never that the host has applied the identity.
+            string choice = _pendingLocal ?? localId ?? string.Empty;
+            bool explicitClear = _pendingLocal == string.Empty;
+            bool sent = false;
+            if ((choice.Length != 0 || explicitClear) && _lastSentLocal != choice &&
+                SendSelectionToServer(choice, explicitClear))
+            {
+                _lastSentLocal = choice;
+                sent = true;
+            }
+
+            bool waiting = _pendingLocal != null || (localBody != null &&
+                (!CharacterIdentity.TryGetActive(localBody, out var identity) ||
+                 string.IsNullOrEmpty(identity.InstanceId)));
+            bool ready = waiting && _ownerRetries > 0 && CharacterRuntime.IsBodySyncReady(localBody) &&
+                TryGetClientId(localBody, out uint owner) && owner != 0 &&
+                TryGetBody(owner, out var mapped) && mapped == localBody;
+            if (ready && !_ownerReady) _nextHello = now;
+            _ownerReady = ready;
+            if ((_helloSent && !ready) || now < _nextHello) return;
+
+            if (ready)
+            {
+                if (!sent && (choice.Length != 0 || explicitClear) && SendSelectionToServer(choice, explicitClear))
+                    _lastSentLocal = choice;
+                _ownerRetries--;
+                if (_ownerRetries == 0 && choice.Length > 0)
+                    Warn("last identity retry for '" + choice + "'; waiting for host instance.");
+            }
+            _nextHello = now + (ready && _ownerRetries < 3 ? 5f : 2f);
+            if (MultiplayerBridge.SendToServer(HelloChannel, new JObject { ["ownerOnly"] = _helloSent }))
+            {
+                _helloSent = true;
+                Log("sent state request to host.");
+            }
+            else LogSendFailure("hello");
         }
 
         private static void LogNetState(bool available, bool running)
@@ -278,12 +294,16 @@ namespace CUCharacterLib
             Assignments.Clear();
             PendingChoices.Clear();
             InstanceIds.Clear();
+            RestoredAssignments.Clear();
+            AssignmentOwners.Clear();
+            ServerPlayers.Clear();
             PendingRestoredBodies.Clear();
             CharacterStates.ResetSessionSync();
             CharacterRegistry.EndRemoteSession();
             CharacterSaveCompat.ClearParkedSession();
             _lastSentLocal = null;
-            _explicitClear = false;
+            _pendingLocal = null;
+            _ownerReady = false;
             _hostAnnounced = false;
             _lastHostId = null;
             _helloSent = false;
@@ -321,8 +341,74 @@ namespace CUCharacterLib
                 // Re-send even when the id is unchanged: the save may contain different ability state.
                 PendingChoices.Remove(clientId);
                 Assignments[clientId] = id;
+                RestoredAssignments.Add(clientId);
+                RecordServerOwner(clientId);
                 BroadcastState(clientId, id, restored: true);
                 Log("host synced restored character '" + id + "' for client " + clientId + ".");
+            }
+        }
+
+        private static void RecordServerOwner(uint clientId)
+        {
+            if (TogetherCompat.TryGetServerPlayer(clientId, out var owner) && owner != null)
+                AssignmentOwners[clientId] = owner;
+        }
+
+        private static void RemoveServerAssignment(uint clientId, string reason)
+        {
+            Assignments.Remove(clientId);
+            PendingChoices.Remove(clientId);
+            InstanceIds.Remove(clientId);
+            AssignmentOwners.Remove(clientId);
+            RestoredAssignments.Remove(clientId);
+            Log("host pruned " + reason + " " + clientId + " from character assignments.");
+        }
+
+        private static void PruneIfOwnerChanged(uint clientId)
+        {
+            if (AssignmentOwners.TryGetValue(clientId, out var recorded) && recorded != null &&
+                TogetherCompat.TryGetServerPlayer(clientId, out var current) &&
+                !ReferenceEquals(recorded, current))
+            {
+                RemoveServerAssignment(clientId, "replaced client");
+            }
+        }
+
+        private static bool IsSameServerOwner(uint clientId)
+        {
+            return ServerPlayers.TryGetValue(clientId, out var current) && current != null &&
+                (!AssignmentOwners.TryGetValue(clientId, out var recorded) || recorded == null ||
+                 ReferenceEquals(recorded, current));
+        }
+
+        private static void PruneServerAssignments()
+        {
+            if (Assignments.Count == 0 && PendingChoices.Count == 0 &&
+                AssignmentOwners.Count == 0 && RestoredAssignments.Count == 0)
+                return;
+            // Failed roster lookup is never proof of disconnect.
+            if (!TogetherCompat.TrySnapshotServerPlayers(ServerPlayers)) return;
+            try
+            {
+                StaleClients.Clear();
+                foreach (var key in Assignments.Keys)
+                    if (!IsSameServerOwner(key) && !StaleClients.Contains(key)) StaleClients.Add(key);
+                foreach (var key in PendingChoices.Keys)
+                    if (!IsSameServerOwner(key) && !StaleClients.Contains(key)) StaleClients.Add(key);
+                foreach (var key in AssignmentOwners.Keys)
+                    if (!IsSameServerOwner(key) && !StaleClients.Contains(key)) StaleClients.Add(key);
+                foreach (var key in RestoredAssignments)
+                    if (!IsSameServerOwner(key) && !StaleClients.Contains(key)) StaleClients.Add(key);
+                for (int i = 0; i < StaleClients.Count; i++)
+                    RemoveServerAssignment(StaleClients[i], "offline client");
+                foreach (var key in Assignments.Keys)
+                    if (!AssignmentOwners.ContainsKey(key) && ServerPlayers.TryGetValue(key, out var current) && current != null)
+                        AssignmentOwners[key] = current;
+            }
+            finally
+            {
+                ServerPlayers.Clear();
+                StaleClients.Clear();
             }
         }
 
@@ -331,14 +417,11 @@ namespace CUCharacterLib
             if (_enumeratePlayersMethod == null) return;
             try
             {
-                ActiveClients.Clear();
-                StaleClients.Clear();
                 foreach (var body in EnumerateBodies())
                 {
                     if (body == null) continue;
                     uint clientId;
                     if (!TryGetClientId(body, out clientId)) continue;
-                    ActiveClients.Add(clientId);
                     string id = CharacterRuntime.GetIdentityId(body);
                     if (string.IsNullOrEmpty(id))
                     {
@@ -346,26 +429,16 @@ namespace CUCharacterLib
                         id = CharacterRuntime.GetIdentityId(body);
                     }
                     if (string.IsNullOrEmpty(id)) continue;
+                    if (CharacterIdentity.TryGetActive(body, out var active) && active.RestoredFromSave)
+                        RestoredAssignments.Add(clientId);
                     CharacterSaveCompat.RememberActiveBody(body);
 
                     string existing;
                     if (Assignments.TryGetValue(clientId, out existing) && string.Equals(existing, id, StringComparison.Ordinal)) continue;
                     Assignments[clientId] = id;
+                    RecordServerOwner(clientId);
                     BroadcastState(clientId, id);
                     Log("host discovered character '" + id + "' on body '" + body.name + "' for client " + clientId + ".");
-                }
-                CharacterRuntime.TryGetLocalBody(out var localBody);
-                if (localBody != null && TryGetClientId(localBody, out var localClientId)) ActiveClients.Add(localClientId);
-                if (ActiveClients.Count > 0 && Assignments.Count > 0)
-                {
-                    foreach (var key in Assignments.Keys)
-                        if (!ActiveClients.Contains(key)) StaleClients.Add(key);
-                    foreach (var key in StaleClients)
-                    {
-                        Assignments.Remove(key);
-                        PendingChoices.Remove(key);
-                        Log("host pruned offline client " + key + " from character assignments.");
-                    }
                 }
             }
             catch (Exception ex)
@@ -402,6 +475,9 @@ namespace CUCharacterLib
             Assignments.Clear();
             PendingChoices.Clear();
             InstanceIds.Clear();
+            RestoredAssignments.Clear();
+            AssignmentOwners.Clear();
+            ServerPlayers.Clear();
             PendingRestoredBodies.Clear();
             _hostAnnounced = false;
             _lastHostId = null;
@@ -426,6 +502,7 @@ namespace CUCharacterLib
         private static JToken OnSelectFromClient(uint sender, JToken payload)
         {
             if (!MultiplayerBridge.IsServer) return new JObject { ["ok"] = false };
+            PruneIfOwnerChanged(sender);
             string id = payload != null ? (payload.Value<string>("id") ?? string.Empty) : string.Empty;
             bool explicitClear = payload != null && payload.Value<bool?>("explicitClear") == true;
             ProcessPendingRestoredBodies();
@@ -435,8 +512,17 @@ namespace CUCharacterLib
             {
                 // Menu selection can arrive after the host restored a different saved character.
                 Assignments[sender] = identity.CharacterId;
+                RestoredAssignments.Add(sender);
+                RecordServerOwner(sender);
                 MultiplayerBridge.SendToClient(sender, StateChannel, MakeState(sender, identity.CharacterId));
                 return new JObject { ["ok"] = true, ["kept"] = identity.CharacterId };
+            }
+            if (!(explicitClear && id.Length == 0) && RestoredAssignments.Contains(sender) &&
+                Assignments.TryGetValue(sender, out var restoredId) &&
+                !string.Equals(id, restoredId, StringComparison.OrdinalIgnoreCase))
+            {
+                MultiplayerBridge.SendToClient(sender, StateChannel, MakeState(sender, restoredId));
+                return new JObject { ["ok"] = true, ["kept"] = restoredId };
             }
             string existing;
             if (id.Length == 0 && !explicitClear && Assignments.TryGetValue(sender, out existing) && !string.IsNullOrEmpty(existing))
@@ -453,8 +539,12 @@ namespace CUCharacterLib
                 id = string.Empty;
             }
             PendingChoices.Remove(sender);
-            if (id.Length == 0 && explicitClear && TryGetBody(sender, out var clearedBody))
-                CharacterSaveCompat.ForgetParkedBody(clearedBody);
+            if (id.Length == 0 && explicitClear)
+            {
+                RestoredAssignments.Remove(sender);
+                if (TryGetBody(sender, out var clearedBody))
+                    CharacterSaveCompat.ForgetParkedBody(clearedBody);
+            }
             if (id.Length > 0 && (payload as JObject)?["menuChoice"]?.Type == JTokenType.Boolean &&
                 payload.Value<bool>("menuChoice")) PendingChoices[sender] = id;
             if (id.Length > 0 && CharacterRegistry.TryGet(id, out var selectedDef) &&
@@ -463,6 +553,7 @@ namespace CUCharacterLib
                 TogetherCompat.TrySetServerLobbySpecies(sender, selectedTpl);
             }
             Assignments[sender] = id;
+            RecordServerOwner(sender);
             ApplyAssignment(sender, id, applyStats: true);
             BroadcastState(sender, id);
             Log("host accepted character '" + id + "' for client " + sender + ".");
@@ -472,6 +563,7 @@ namespace CUCharacterLib
         private static JToken OnHelloFromClient(uint sender, JToken payload)
         {
             if (!MultiplayerBridge.IsServer) return new JObject { ["ok"] = false };
+            PruneIfOwnerChanged(sender);
             if (TryGetBody(sender, out var senderBody) && !CharacterRuntime.TryGetId(senderBody, out _))
                 CharacterSaveCompat.TryResumeParkedBody(senderBody);
             ProcessPendingRestoredBodies();
@@ -545,21 +637,33 @@ namespace CUCharacterLib
             ApplyAssignment(clientId, id, applyStats, localBody);
         }
 
+        private static void ConfirmLocalClientState(bool isLocal, Body body, string id)
+        {
+            if (!isLocal || MultiplayerBridge.IsServer) return;
+            if (string.IsNullOrEmpty(id))
+            {
+                _pendingLocal = null;
+                _lastSentLocal = string.Empty;
+                return;
+            }
+            if (CharacterIdentity.TryGetActive(body, out var active) && !string.IsNullOrEmpty(active.InstanceId))
+            {
+                _pendingLocal = null;
+                _lastSentLocal = id;
+            }
+        }
+
         private static void ApplyAssignment(uint clientId, string id, bool applyStats, Body localBody)
         {
             Body body;
             if (!TryGetBody(clientId, out body) || body == null) return;
             bool isLocal = body == localBody;
             if (isLocal) CharacterSession.LocalId = string.IsNullOrEmpty(id) ? null : id;
-            if (isLocal && !MultiplayerBridge.IsServer)
-            {
-                _lastSentLocal = id ?? string.Empty;
-                _explicitClear = false;
-            }
 
             if (string.IsNullOrEmpty(id))
             {
                 if (CharacterRuntime.TryGetId(body, out _)) CharacterRuntime.Clear(body);
+                ConfirmLocalClientState(isLocal, body, id);
                 return;
             }
 
@@ -570,6 +674,7 @@ namespace CUCharacterLib
                 return;
             }
 
+            bool rebuiltTemplate = false;
             if (applyStats && MultiplayerBridge.IsServer &&
                 CharacterRegistry.TryGetTemplate(definition, out int template) &&
                 body.charType != template)
@@ -577,6 +682,7 @@ namespace CUCharacterLib
                 if (TogetherCompat.TryEnsureServerPlayerTemplate(body, template, out var rebuiltBody) && rebuiltBody != null)
                 {
                     body = rebuiltBody;
+                    rebuiltTemplate = true;
                     CharacterRuntime.TryGetLocalBody(out localBody);
                     isLocal = body == localBody;
                 }
@@ -591,12 +697,18 @@ namespace CUCharacterLib
                 if (selected && CharacterIdentity.TryGetActive(body, out var existing) && !existing.RestoredFromSave)
                     existing.SelectionRecorded = true;
                 ApplyRemoteInstance(clientId, body);
+                ConfirmLocalClientState(isLocal, body, id);
                 return;
             }
 
             bool fresh = CharacterRuntime.Apply(definition, body, applyStats, selected);
             ApplyRemoteInstance(clientId, body);
+            ConfirmLocalClientState(isLocal, body, id);
             if (isLocal) CharacterRuntime.RefreshWoundView(definition, body);
+            if (applyStats && MultiplayerBridge.IsServer && (fresh || rebuiltTemplate))
+            {
+                BroadcastState(clientId, id);
+            }
             if (fresh)
             {
                 Log("applied character '" + id + "' to body '" + body.name + "' (client " + clientId + ", stats=" + applyStats + ").");

@@ -155,6 +155,7 @@ namespace CUCharacterLib
             try
             {
                 TogetherCompat.NotifyLocalTemplateSelected(template);
+                CharacterNetwork.NotifyLocalSelectionChanged(definition);
                 if (_menu != null) ApplySelectedText(_menu);
             }
             finally

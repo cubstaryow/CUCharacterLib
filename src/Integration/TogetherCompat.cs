@@ -59,6 +59,7 @@ namespace CUCharacterLib
         private static FieldInfo _playerSelectedCharField;
         private static PropertyInfo _playerIdProp;
         private static PropertyInfo _allPlayersProp;
+        private static FieldInfo _playersByIdField;
         private static FieldInfo _knetidIdField;
 
         private static Type _charSelectWaitType;
@@ -79,6 +80,16 @@ namespace CUCharacterLib
         private static Type _syncBodyType;
         private static MethodInfo _syncBodyOnCharChanged;
 
+        private static Type _mpBodyType;
+        private static MethodInfo _mpBodyResetToStock;
+        private static MethodInfo _mpBodyApplyLocalSkin;
+        private static MethodInfo _mpBodyApplyRemoteSkin;
+        private static Type _mpSkinSyncType;
+        private static MethodInfo _mpSkinOnBodyPartReady;
+        private static Type _skinSpriteReplacerType;
+        private static FieldInfo _ssrActiveField;
+        private static FieldInfo _ssrSpritesField;
+
         private static Type _playerSavedStateType;
         private static ConstructorInfo _stateCaptureCtor;
         private static MethodInfo _stateApplyMethod;
@@ -91,6 +102,7 @@ namespace CUCharacterLib
         private static readonly HashSet<int> PatchedPlayerDisconnectHooks = new HashSet<int>();
         private static readonly HashSet<int> PatchedCharSelectHooks = new HashSet<int>();
         private static readonly HashSet<int> PatchedSpeciesRebuildHooks = new HashSet<int>();
+        private static readonly HashSet<int> PatchedSkinHooks = new HashSet<int>();
 
         [ThreadStatic]
         private static Stack<string> _loadRunStack;
@@ -300,6 +312,7 @@ namespace CUCharacterLib
                 if (_playerIdProp != null && _playerIdProp.PropertyType.IsValueType)
                     _knetidIdField = _playerIdProp.PropertyType.GetField("id", All);
                 _allPlayersProp = _scavPlayerType.GetProperty("AllPlayers", All);
+                _playersByIdField = _scavPlayerType.GetField("ClientIdToPlayerDict", All);
                 if (_savesystemPatchType != null)
                 {
                     _resolvePlayerFile = FindMethod(_savesystemPatchType, "ResolvePlayerFile", _scavPlayerType);
@@ -314,6 +327,25 @@ namespace CUCharacterLib
                 _syncBodyOnCharChanged = FindMethod(_syncBodyType, "OnCharacterSelectedChanged");
             if (_syncBodyProp == null)
                 Warn("Together.NetBody.syncBody unavailable; network item grants suspended.");
+
+            _mpBodyType = mp.GetType("MpBody", false);
+            if (_mpBodyType != null)
+            {
+                _mpBodyResetToStock = FindMethod(_mpBodyType, "ResetBodyToStock", typeof(Body));
+                _mpBodyApplyLocalSkin = _mpBodyType.GetMethods(All)
+                    .FirstOrDefault(m => string.Equals(m.Name, "ApplyLocalSkin", StringComparison.Ordinal));
+                _mpBodyApplyRemoteSkin = _mpBodyType.GetMethods(All)
+                    .FirstOrDefault(m => string.Equals(m.Name, "ApplyRemoteSkin", StringComparison.Ordinal));
+            }
+            _mpSkinSyncType = mp.GetType("MpSkinSync", false);
+            if (_mpSkinSyncType != null)
+                _mpSkinOnBodyPartReady = FindMethod(_mpSkinSyncType, "OnBodyPartReady", typeof(Body));
+            _skinSpriteReplacerType = mp.GetType("SkinSpriteReplacer", false);
+            if (_skinSpriteReplacerType != null)
+            {
+                _ssrActiveField = _skinSpriteReplacerType.GetField("<Active>k__BackingField", All);
+                _ssrSpritesField = _skinSpriteReplacerType.GetField("<Sprites>k__BackingField", All);
+            }
 
             _charSelectWaitType = mp.GetType("Together.CharacterSelectWait", false);
             if (_charSelectWaitType != null)
@@ -603,36 +635,162 @@ namespace CUCharacterLib
             }
         }
 
+        private static bool CanReadServerPlayers() =>
+            EnsureAssemblyResolved() != null && IsRunning && IsServer &&
+            _playerIdProp != null && _knetidIdField?.FieldType == typeof(ushort);
+
+        private static bool TryReadPlayerId(object player, out uint clientId, out object key)
+        {
+            clientId = 0;
+            key = null;
+            if (player == null || (player is UnityEngine.Object unityPlayer && unityPlayer == null)) return false;
+            key = _playerIdProp.GetValue(player, null);
+            if (key == null || !(_knetidIdField.GetValue(key) is ushort id)) return false;
+            clientId = id;
+            return true;
+        }
+
+        // The roster includes players still choosing a species or waiting for a new Body.
+        // A partial snapshot must never be used to infer that a player disconnected.
+        internal static bool TrySnapshotServerPlayers(Dictionary<uint, object> players)
+        {
+            if (players == null) return false;
+            players.Clear();
+            bool complete = false;
+            try
+            {
+                if (!CanReadServerPlayers()) return false;
+                var byId = _playersByIdField?.GetValue(null) as System.Collections.IDictionary;
+                var all = byId?.Values ?? (_allPlayersProp?.GetValue(null, null) as System.Collections.IEnumerable);
+                if (all == null) return false;
+                foreach (var player in all)
+                {
+                    if (!TryReadPlayerId(player, out uint id, out var key) || players.ContainsKey(id)) return false;
+                    if (byId != null && !ReferenceEquals(byId[key], player)) return false;
+                    players.Add(id, player);
+                }
+                complete = byId == null || byId.Count == players.Count;
+                return complete;
+            }
+            catch (Exception) { return false; }
+            finally
+            {
+                if (!complete) players.Clear();
+            }
+        }
+
+        internal static bool TryGetServerPlayer(uint clientId, out object player)
+        {
+            player = null;
+            if (clientId > ushort.MaxValue) return false;
+            try
+            {
+                if (!CanReadServerPlayers()) return false;
+                if (_playersByIdField?.GetValue(null) is System.Collections.IDictionary byId)
+                {
+                    var key = Activator.CreateInstance(_playerIdProp.PropertyType);
+                    _knetidIdField.SetValue(key, (ushort)clientId);
+                    var candidate = byId[key];
+                    if (!TryReadPlayerId(candidate, out uint id, out _) || id != clientId) return false;
+                    player = candidate;
+                    return true;
+                }
+                if (!(_allPlayersProp?.GetValue(null, null) is System.Collections.IEnumerable all)) return false;
+                foreach (var candidate in all)
+                {
+                    if (!TryReadPlayerId(candidate, out uint id, out _) || id != clientId) continue;
+                    player = candidate;
+                    return true;
+                }
+            }
+            catch (Exception) { return false; }
+            return false;
+        }
+
         internal static bool TrySetServerLobbySpecies(uint clientId, int template)
         {
-            if (EnsureAssemblyResolved() == null || !IsRunning || !IsServer || _allPlayersProp == null || _playerIdProp == null || _knetidIdField == null || _playerSelectedCharField == null)
+            if (!TryGetServerPlayer(clientId, out var plr) || _playerSelectedCharField == null)
                 return false;
             if (template < 0) template = 0;
             if (template > 2) template = 2;
             try
             {
-                var all = _allPlayersProp.GetValue(null, null) as System.Collections.IEnumerable;
-                if (all == null) return false;
-                foreach (var plr in all)
-                {
-                    if (plr == null) continue;
-                    var idObj = _playerIdProp.GetValue(plr, null);
-                    if (idObj == null) continue;
-                    var rawId = _knetidIdField.GetValue(idObj);
-                    if (rawId is ushort cid && cid == clientId)
-                    {
-                        _playerSelectedCharField.SetValue(plr, (byte)template);
-                        if (_cswSelectionsField?.GetValue(null) is System.Collections.IDictionary dict && dict.Contains(idObj))
-                            dict[idObj] = (byte)template;
-                        return true;
-                    }
-                }
+                var idObj = _playerIdProp.GetValue(plr, null);
+                _playerSelectedCharField.SetValue(plr, (byte)template);
+                if (_cswSelectionsField?.GetValue(null) is System.Collections.IDictionary dict && dict.Contains(idObj))
+                    dict[idObj] = (byte)template;
+                return true;
             }
             catch (Exception ex)
             {
                 Warn("TrySetServerLobbySpecies failed: " + ex.GetBaseException().Message);
             }
             return false;
+        }
+
+        internal static void DisableTogetherSkinReplacers(Body body)
+        {
+            if (body == null || EnsureAssemblyResolved() == null || _skinSpriteReplacerType == null ||
+                _ssrActiveField == null || _ssrSpritesField == null)
+                return;
+            try
+            {
+                var replacers = body.GetComponentsInChildren(_skinSpriteReplacerType, true);
+                if (replacers == null) return;
+                for (int i = 0; i < replacers.Length; i++)
+                {
+                    var replacer = replacers[i];
+                    if (replacer == null) continue;
+                    // Never Destroy(): SkinSpriteReplacer.OnDestroy() calls Restore() at end of frame.
+                    _ssrActiveField.SetValue(replacer, false);
+                    _ssrSpritesField.SetValue(replacer, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                Warn("DisableTogetherSkinReplacers failed: " + ex.GetBaseException().Message);
+            }
+        }
+
+        internal static bool TryInstallSkinGuardHooks(Harmony harmony, MethodInfo afterBodySkinReset, MethodInfo afterAnySkinApplied)
+        {
+            if (harmony == null || EnsureAssemblyResolved() == null) return false;
+            lock (InitLock)
+            {
+                int key = ((afterBodySkinReset?.MetadataToken ?? 0) * 397) ^ (afterAnySkinApplied?.MetadataToken ?? 0);
+                if (PatchedSkinHooks.Contains(key)) return true;
+                bool any = false;
+                if (afterBodySkinReset != null)
+                {
+                    var hm = new HarmonyMethod(afterBodySkinReset);
+                    if (_mpBodyResetToStock != null)
+                    {
+                        harmony.Patch(_mpBodyResetToStock, postfix: hm);
+                        any = true;
+                    }
+                    if (_mpSkinOnBodyPartReady != null)
+                    {
+                        harmony.Patch(_mpSkinOnBodyPartReady, postfix: hm);
+                        any = true;
+                    }
+                }
+                if (afterAnySkinApplied != null)
+                {
+                    var hm = new HarmonyMethod(afterAnySkinApplied);
+                    if (_mpBodyApplyLocalSkin != null)
+                    {
+                        harmony.Patch(_mpBodyApplyLocalSkin, postfix: hm);
+                        any = true;
+                    }
+                    if (_mpBodyApplyRemoteSkin != null)
+                    {
+                        harmony.Patch(_mpBodyApplyRemoteSkin, postfix: hm);
+                        any = true;
+                    }
+                }
+                if (any) PatchedSkinHooks.Add(key);
+                return any;
+            }
         }
 
         internal static bool TryEnsureServerPlayerTemplate(Body body, int template, out Body activeBody)
@@ -646,11 +804,27 @@ namespace CUCharacterLib
             {
                 var plr = _playerForBody?.Invoke(null, new object[] { body });
                 if (plr == null) return false;
+                bool needRebuild = body.charType != template;
                 if (_playerSelectedCharField != null)
                 {
                     object currentSel = _playerSelectedCharField.GetValue(plr);
                     if (!(currentSel is byte b && b == (byte)template))
                         _playerSelectedCharField.SetValue(plr, (byte)template);
+                }
+                if (needRebuild && _spawnServerRebuildIfMismatch != null)
+                {
+                    _rebuildingSpecies = true;
+                    try
+                    {
+                        _spawnServerRebuildIfMismatch.Invoke(null, new[] { plr });
+                    }
+                    finally
+                    {
+                        _rebuildingSpecies = false;
+                    }
+                    if (TryGetPlayerBody(plr, out var rebuilt) && rebuilt != null)
+                        activeBody = rebuilt;
+                    return true;
                 }
                 if (_netBodyType != null && _syncBodyProp != null && _spawnApplySelectedToSyncBody != null)
                 {
@@ -658,21 +832,7 @@ namespace CUCharacterLib
                     var sb = netBody != null ? _syncBodyProp.GetValue(netBody, null) : null;
                     if (sb != null) _spawnApplySelectedToSyncBody.Invoke(null, new[] { sb, plr });
                 }
-                if (body.charType == template) return false;
-                if (_spawnServerRebuildIfMismatch == null) return false;
-
-                _rebuildingSpecies = true;
-                try
-                {
-                    _spawnServerRebuildIfMismatch.Invoke(null, new[] { plr });
-                }
-                finally
-                {
-                    _rebuildingSpecies = false;
-                }
-                if (TryGetPlayerBody(plr, out var rebuilt) && rebuilt != null)
-                    activeBody = rebuilt;
-                return true;
+                return false;
             }
             catch (Exception ex)
             {
