@@ -1,73 +1,81 @@
 using System;
 using System.IO;
-using System.Linq;
-using System.Reflection;
 using HarmonyLib;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
-using UnityEngine;
 
 namespace CUCharacterLib
 {
     /// <summary>
-    /// Together 5.5.8/5.5.9 + QoL 1.1.x flat/multi-slot MP saves write per-player bodies through
-    /// Together.SavesystemPatch.WriteBodyFile instead of CCL's SaveCoordinator capture.
-    /// This compatibility layer writes our body provider into those files and restores it on load.
-    /// Uses reflection only; Together is an optional dependency.
+    /// Together 5.5.8 / 5.5.9 / 5.5.11+ flat/multi-slot MP saves write per-player bodies through
+    /// Together.SavesystemPatch.WriteSaveForBody (5.5.11+) or WriteBodyFile (5.5.8/5.5.9).
+    /// This compatibility layer delegates all Together reflection to TogetherCompat, works alongside
+    /// CclMpSaveFix (idempotently skipping duplicate writes when CCL already persisted the payload),
+    /// and restores/clears character identity on load.
     /// </summary>
     internal static partial class CharacterSaveCompat
     {
-        private const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
         private const string ProviderKey = CharacterLibPlugin.Guid + ".character.v1";
         private static readonly CharacterSaveProvider Provider = new CharacterSaveProvider();
+        private static readonly JsonSerializerSettings AsciiSafeJson = new JsonSerializerSettings
+        {
+            StringEscapeHandling = StringEscapeHandling.EscapeNonAscii,
+            Formatting = Formatting.None
+        };
 
-        private static Type _savesystemPatchType;
-        private static PropertyInfo _netIsRunning;
-        private static PropertyInfo _usesSlotLayout;
-        private static FieldInfo _lastLoadedFile;
-        private static MethodInfo _writeBodyFile;
         private static bool _installed;
+        private static bool _tryLoadPatched;
+        private static bool _writeHookPatched;
+        private static bool _reconnectInstalled;
 
         internal static void Install(Harmony harmony)
         {
-            if (_installed || harmony == null) return;
-            _installed = true;
+            if (harmony == null) return;
             try
             {
-                var mpAssembly = AppDomain.CurrentDomain.GetAssemblies()
-                    .FirstOrDefault(a => string.Equals(a.GetName().Name, "CasualtiesMP", StringComparison.OrdinalIgnoreCase));
-                if (mpAssembly == null)
+                TogetherCompat.Install(harmony);
+                if (!TogetherCompat.IsLoaded)
                 {
-                    Log("Together not loaded; flat-slot save compat skipped.");
+                    Log("Together not loaded yet; flat-slot save compat deferred.");
                     return;
                 }
 
-                var netType = mpAssembly.GetType("Together.Net", false);
-                CharacterNetwork.InitializeBodySync(mpAssembly);
-                _savesystemPatchType = mpAssembly.GetType("Together.SavesystemPatch", false);
-
-                _netIsRunning = netType?.GetProperty("IsRunning", All);
-                _usesSlotLayout = _savesystemPatchType?.GetProperty("UsesSlotLayout", All);
-                _lastLoadedFile = _savesystemPatchType?.GetField("LastLoadedFile", All);
-                _writeBodyFile = _savesystemPatchType?.GetMethod("WriteBodyFile", All);
-                try { InstallReconnect(harmony, mpAssembly); }
-                catch (Exception ex) { Warn("reconnect integration failed: " + ex.GetBaseException().Message); }
-
-                if (_writeBodyFile != null)
+                if (!_reconnectInstalled)
                 {
-                    harmony.Patch(_writeBodyFile,
-                        postfix: new HarmonyMethod(typeof(CharacterSaveCompat), nameof(AfterWriteBodyFile)));
+                    try { _reconnectInstalled = InstallReconnect(harmony); }
+                    catch (Exception ex) { Warn("reconnect integration failed: " + ex.GetBaseException().Message); }
                 }
 
-                var tryLoadGame = typeof(SaveSystem).GetMethod("TryLoadGame", All);
-                if (tryLoadGame != null)
+                if (!_writeHookPatched)
                 {
-                    harmony.Patch(tryLoadGame,
-                        postfix: new HarmonyMethod(typeof(CharacterSaveCompat), nameof(AfterTryLoadGame)) { priority = Priority.Low });
+                    var postfix = typeof(CharacterSaveCompat).GetMethod(nameof(AfterWriteBodyFile),
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                    _writeHookPatched = TogetherCompat.TryInstallBodyWriteHook(harmony, postfix);
                 }
 
-                Log("flat-slot save compat installed (writeBodyFile=" + (_writeBodyFile != null) +
-                    ", tryLoadGame=" + (tryLoadGame != null) + ").");
+                if (!_tryLoadPatched)
+                {
+                    var tryLoadGame = typeof(SaveSystem).GetMethod("TryLoadGame",
+                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static,
+                        null, Type.EmptyTypes, null);
+                    if (tryLoadGame != null)
+                    {
+                        var hm = new HarmonyMethod(typeof(CharacterSaveCompat), nameof(AfterTryLoadGame))
+                        {
+                            after = new[] { "CasualtiesMP", "net.cucorelib" },
+                            priority = Priority.Low
+                        };
+                        harmony.Patch(tryLoadGame, postfix: hm);
+                        _tryLoadPatched = true;
+                    }
+                }
+
+                _installed = _writeHookPatched && _tryLoadPatched;
+                Log("flat-slot save compat status (" + TogetherCompat.GetDiagnosticsSummary() +
+                    ", writeHook=" + _writeHookPatched +
+                    ", tryLoadGame=" + _tryLoadPatched +
+                    ", cclSaveFix=" + CclMpSaveFix.State +
+                    (string.IsNullOrEmpty(CclMpSaveFix.ActiveOwner) ? "" : ":" + CclMpSaveFix.ActiveOwner) + ").");
             }
             catch (Exception ex)
             {
@@ -75,26 +83,17 @@ namespace CUCharacterLib
             }
         }
 
-        private static bool GetBool(PropertyInfo property)
-        {
-            return property?.GetValue(null) is bool value && value;
-        }
+        internal static bool IsLoadingPlayer => TogetherCompat.IsLoadingPlayer;
 
-        private static string GetString(FieldInfo field)
-        {
-            return field?.GetValue(null) as string;
-        }
+        private static bool IsFlatSlotActive() => TogetherCompat.IsFlatSlotActive;
 
-        internal static bool IsLoadingPlayer => !string.IsNullOrEmpty(GetString(_lastLoadedFile));
-
-        private static bool IsFlatSlotActive()
+        // Positional parameters (__0, __1) stay compatible across Together 5.5.8/5.5.9 (dest, body)
+        // and Together 5.5.11+ (saveSvFilePath, body).
+        private static void AfterWriteBodyFile(string __0, Body __1)
         {
-            return GetBool(_netIsRunning) && GetBool(_usesSlotLayout);
-        }
-
-        private static void AfterWriteBodyFile(string dest, Body body)
-        {
-            if (body == null || string.IsNullOrEmpty(dest) || !File.Exists(dest) || !GetBool(_netIsRunning)) return;
+            string dest = __0;
+            Body body = __1;
+            if (body == null || string.IsNullOrEmpty(dest) || !File.Exists(dest) || !TogetherCompat.IsRunning) return;
             try
             {
                 JToken payload = Provider.Capture(body);
@@ -137,8 +136,16 @@ namespace CUCharacterLib
                     string temp = dest + "." + Guid.NewGuid().ToString("N") + ".tmp";
                     try
                     {
-                        File.WriteAllBytes(temp, SaveSystem.Zip(JsonConvert.SerializeObject(root, Formatting.None)));
-                        File.Replace(temp, dest, null);
+                        string json = JsonConvert.SerializeObject(root, AsciiSafeJson);
+                        File.WriteAllBytes(temp, SaveSystem.Zip(json));
+                        try
+                        {
+                            File.Replace(temp, dest, null);
+                        }
+                        catch (Exception replaceEx) when (replaceEx is IOException || replaceEx is PlatformNotSupportedException)
+                        {
+                            File.Copy(temp, dest, overwrite: true);
+                        }
                     }
                     finally { if (File.Exists(temp)) File.Delete(temp); }
                     Log("updated character payload in Together player save.");
@@ -154,11 +161,9 @@ namespace CUCharacterLib
         {
             try
             {
-                if (!SaveSystem.loadedRun || !GetBool(_netIsRunning)) return;
+                if (!SaveSystem.loadedRun || !TogetherCompat.IsRunning) return;
 
-                string path = GetString(_lastLoadedFile);
-                if (string.IsNullOrEmpty(path) && !IsFlatSlotActive()) return;
-                if (string.IsNullOrEmpty(path)) path = SaveSystem.runToLoad;
+                string path = TogetherCompat.CurrentLoadingFile;
                 if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
 
                 Body body = PlayerCamera.main != null ? PlayerCamera.main.body : null;
@@ -197,7 +202,7 @@ namespace CUCharacterLib
                     ((payload as JObject)?["instanceId"] == null || loaded.InstanceId == payload.Value<string>("instanceId")) &&
                     JToken.DeepEquals(CharacterStates.CaptureForSave(body), (payload as JObject)?["states"] as JObject))
                 {
-                    // CCL's own SaveCoordinator already restored it; still tell the network layer.
+                    // CCL's own SaveCoordinator (via CclMpSaveFix) already restored it; still tell the network layer.
                     CharacterNetwork.NotifyBodyRestored(body);
                     return;
                 }

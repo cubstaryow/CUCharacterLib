@@ -59,22 +59,14 @@ namespace CUCharacterLib
         private delegate bool TryGetClientIdDelegate(Body body, out uint clientId);
         private static TryGetBodyDelegate _tryGetBodyFast;
         private static TryGetClientIdDelegate _tryGetClientIdFast;
-        private static Type _netBodyType;
-        private static PropertyInfo _syncBody;
-
         internal static void InitializeBodySync(Assembly mp)
         {
-            _netBodyType = mp.GetType("Together.NetBody", false);
-            _syncBody = _netBodyType?.GetProperty("syncBody", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (_syncBody == null) Warn("Together.NetBody.syncBody unavailable; network item grants suspended.");
+            // Delegated to TogetherCompat.
         }
 
         internal static bool HasSyncBody(Body body)
         {
-            // NetBody.netId throws while the owner is joining. Read the backing sync reference only.
-            if (_syncBody == null) return false;
-            var netBody = body.GetComponent(_netBodyType);
-            return netBody != null && _syncBody.GetValue(netBody) != null;
+            return TogetherCompat.HasSyncBody(body);
         }
 
         internal static void Initialize()

@@ -16,36 +16,26 @@ namespace CUCharacterLib
         // and belongs to exactly one disconnect snapshot. Never write into Together's dictionary.
         private static readonly ConditionalWeakTable<Dictionary<string, string>, JObject> Parked =
             new ConditionalWeakTable<Dictionary<string, string>, JObject>();
-        private static MethodInfo _playerForBody, _playerFile;
         private const string RebuildCommand = "cuchar_rebuild";
         private const string RebuildChannel = "cucharacterlib.rebuild.v1";
-        private static FieldInfo _localPlayer;
-        private static PropertyInfo _slotArmed;
         private static bool _rebuildInstalled;
         private static float _nextClientRequest;
         private sealed class RebuildLimit { internal float Next; }
         private static readonly ConditionalWeakTable<Body, RebuildLimit> RebuildLimits = new ConditionalWeakTable<Body, RebuildLimit>();
 
-        private static void InstallReconnect(Harmony harmony, Assembly mp)
+        private static bool InstallReconnect(Harmony harmony)
         {
-            var player = mp.GetType("Together.ScavPlayer");
-            _playerForBody = player?.GetMethod("GetPlayerFromBody", All, null, new[] { typeof(Body) }, null);
-            if (player != null)
-                _playerFile = _savesystemPatchType?.GetMethod("PlayerSavePath", All, null, new[] { player }, null);
-            try { InstallRebuild(mp, player); }
+            try { InstallRebuild(); }
             catch (Exception ex) { Warn("self-rebuild registration failed: " + ex.GetBaseException().Message); }
 
-            var state = mp.GetType("Together.PlayerSavedState");
-            var signature = new[] { typeof(Body) };
-            var capture = state?.GetConstructor(All, null, signature, null);
-            var apply = state?.GetMethod("Apply", All, null, signature, null);
-            if (capture == null || apply == null || state.GetField("MindMemory", All)?.FieldType != typeof(Dictionary<string, string>))
+            var park = typeof(CharacterSaveCompat).GetMethod(nameof(ParkCharacter), BindingFlags.NonPublic | BindingFlags.Static);
+            var resume = typeof(CharacterSaveCompat).GetMethod(nameof(ResumeCharacter), BindingFlags.NonPublic | BindingFlags.Static);
+            if (!TogetherCompat.TryInstallDisconnectHooks(harmony, park, resume))
             {
                 Warn("Together reconnect snapshot unavailable.");
-                return;
+                return false;
             }
-            harmony.Patch(capture, postfix: new HarmonyMethod(typeof(CharacterSaveCompat), nameof(ParkCharacter)));
-            harmony.Patch(apply, prefix: new HarmonyMethod(typeof(CharacterSaveCompat), nameof(ResumeCharacter)));
+            return true;
         }
 
         private static void ParkCharacter(Body __0, Dictionary<string, string> ___MindMemory)
@@ -109,19 +99,16 @@ namespace CUCharacterLib
             return true;
         }
 
-        private static void InstallRebuild(Assembly mp, Type player)
+        private static void InstallRebuild()
         {
-            _localPlayer = player?.GetField("LocalPlayer", All);
-            _slotArmed = _savesystemPatchType?.GetProperty("SlotArmed", All);
-            var localOnly = mp.GetType("Together.Con")?.GetField("localonly_commands", All)?.GetValue(null) as ISet<string>;
-            if (localOnly == null || _localPlayer == null || _playerForBody == null || _playerFile == null)
+            if (!TogetherCompat.CanCheckHostPlayer || !TogetherCompat.CanResolvePlayerSavePath ||
+                !TogetherCompat.TryRegisterLocalOnlyCommand(RebuildCommand))
             {
                 Warn("Self-rebuild unavailable on this Together version.");
                 return;
             }
             // Together keeps local commands on the caller even in admin mode, and rejects
             // forwarding them through its server console. Never dispatch a cheat command.
-            localOnly.Add(RebuildCommand);
             MultiplayerBridge.RegisterServerHandler(RebuildChannel, OnRebuildRequest);
             // ConsoleScript.Start skips all vanilla commands if the live list is already nonempty.
             // CCL queues early registrations until RegisterAllCommands finishes.
@@ -168,8 +155,7 @@ namespace CUCharacterLib
 
         private static bool IsHostPlayer(Body body)
         {
-            var local = _localPlayer.GetValue(null);
-            return local != null && ReferenceEquals(local, _playerForBody.Invoke(null, new object[] { body }));
+            return TogetherCompat.IsHostPlayer(body);
         }
 
         private static JToken OnRebuildRequest(uint sender, JToken packet)
@@ -195,10 +181,8 @@ namespace CUCharacterLib
             const string unavailable = "当前没有可读取的有效玩家存档，未重建。请等待自动存档或手动存档成功。";
             try
             {
-                if (IsFlatSlotActive() && !GetBool(_slotArmed)) return unavailable;
-                var playerObject = _playerForBody.Invoke(null, new object[] { body });
-                var path = playerObject == null ? null : _playerFile.Invoke(null, new[] { playerObject }) as string;
-                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return unavailable;
+                if (IsFlatSlotActive() && !TogetherCompat.SlotArmed) return unavailable;
+                if (!TogetherCompat.TryGetPlayerSavePath(body, out var path) || string.IsNullOrEmpty(path) || !File.Exists(path)) return unavailable;
                 byte[] bytes = File.ReadAllBytes(path);
                 if (bytes.Length < 18 || bytes[0] != 0x1f || bytes[1] != 0x8b) return unavailable;
                 var root = JObject.Parse(SaveSystem.Unzip(bytes));
@@ -221,7 +205,8 @@ namespace CUCharacterLib
             catch (Exception ex) { Warn("rebuild failed: " + ex.GetType().Name); return "读取或恢复失败，请检查主机存档。"; }
         }
 
-        private static readonly MethodInfo ConsoleLog = typeof(ConsoleScript).GetMethod("LogToConsole", All, null, new[] { typeof(string) }, null);
+        private static readonly MethodInfo ConsoleLog = typeof(ConsoleScript).GetMethod("LogToConsole",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(string) }, null);
         private static void Report(string message)
         {
             Log(message);

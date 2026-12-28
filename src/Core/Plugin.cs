@@ -9,6 +9,7 @@ namespace CUCharacterLib
 {
     [BepInPlugin(Guid, "CUCharacterLib", Version)]
     [BepInDependency("net.cucorelib", BepInDependency.DependencyFlags.HardDependency)]
+    [BepInDependency("CasualtiesMP", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class CharacterLibPlugin : BaseUnityPlugin
     {
         public const string Guid = "net.cucharacterlib";
@@ -46,6 +47,8 @@ namespace CUCharacterLib
                 SaveRegistry.RegisterBodyProvider(Guid + ".character.v1", new CharacterSaveProvider());
                 try { SaveRegistry.RegisterItemProvider(Guid + ".bound.v1", new BoundItemSaveProvider()); }
                 catch (Exception ex) { Log.LogWarning("[CUCharacterLib] item binding save registration failed: " + ex.Message); }
+                TogetherCompat.Install(_harmony);
+                CclMpSaveFix.Install();
                 CharacterSaveCompat.Install(_harmony);
                 try { BoundItemMultiplayer.Install(_harmony); }
                 catch (Exception ex) { Log.LogWarning("[CUCharacterLib] Together item guard installation failed: " + ex.Message); }
@@ -67,7 +70,13 @@ namespace CUCharacterLib
 
         private void Start()
         {
-            if (_harmony != null) CharacterChip.Install(_harmony);
+            if (_harmony != null)
+            {
+                TogetherCompat.Install(_harmony);
+                CclMpSaveFix.Install();
+                CharacterSaveCompat.Install(_harmony);
+                CharacterChip.Install(_harmony);
+            }
             if (_harmony != null && Config.Bind("Compatibility", "RaceFramework064Menu", false,
                 "实验性选角兼容，仅适用于 RaceFramework 0.6.4。重启后生效。").Value)
                 RaceFrameworkMenu.Install(_harmony);
@@ -99,6 +108,7 @@ namespace CUCharacterLib
             CharacterMedical.Reset();
             try
             {
+                CclMpSaveFix.Uninstall();
                 _harmony?.UnpatchSelf();
                 CharacterChip.RestoreHud();
             }
