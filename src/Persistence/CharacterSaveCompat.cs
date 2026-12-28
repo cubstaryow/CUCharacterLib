@@ -27,6 +27,8 @@ namespace CUCharacterLib
         private static bool _tryLoadPatched;
         private static bool _writeHookPatched;
         private static bool _reconnectInstalled;
+        private static bool _charSelectHooksPatched;
+        private static bool _speciesRebuildHooksPatched;
 
         internal static void Install(Harmony harmony)
         {
@@ -44,6 +46,20 @@ namespace CUCharacterLib
                 {
                     try { _reconnectInstalled = InstallReconnect(harmony); }
                     catch (Exception ex) { Warn("reconnect integration failed: " + ex.GetBaseException().Message); }
+                }
+
+                if (!_charSelectHooksPatched)
+                {
+                    var afterEnterWait = typeof(CharacterSaveCompat).GetMethod(nameof(AfterTogetherCharSelectOpened),
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                    _charSelectHooksPatched = TogetherCompat.TryInstallCharSelectHooks(harmony, afterEnterWait);
+                }
+
+                if (!_speciesRebuildHooksPatched)
+                {
+                    var afterRebuild = typeof(CharacterSaveCompat).GetMethod(nameof(AfterTogetherSpeciesRebuilt),
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                    _speciesRebuildHooksPatched = TogetherCompat.TryInstallSpeciesRebuildHooks(harmony, afterRebuild, afterRebuild);
                 }
 
                 if (!_writeHookPatched)
@@ -214,6 +230,18 @@ namespace CUCharacterLib
             {
                 Warn("AfterTryLoadGame failed: " + ex.Message);
             }
+        }
+
+        private static void AfterTogetherCharSelectOpened()
+        {
+            try { CharacterMenu.OnTogetherCharSelectOpened(); }
+            catch (Exception ex) { Warn("AfterTogetherCharSelectOpened failed: " + ex.GetBaseException().Message); }
+        }
+
+        private static void AfterTogetherSpeciesRebuilt()
+        {
+            try { CharacterNetwork.OnTogetherSpeciesRebuilt(); }
+            catch (Exception ex) { Warn("AfterTogetherSpeciesRebuilt failed: " + ex.GetBaseException().Message); }
         }
 
         private static void Log(string message)

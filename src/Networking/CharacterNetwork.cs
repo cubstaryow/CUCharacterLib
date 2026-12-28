@@ -396,6 +396,33 @@ namespace CUCharacterLib
                  ", running=" + MultiplayerBridge.IsRunning + ").");
         }
 
+        internal static void ClearServerAssignmentsForMenu()
+        {
+            if (MultiplayerBridge.IsRunning && !MultiplayerBridge.IsServer) return;
+            Assignments.Clear();
+            PendingChoices.Clear();
+            InstanceIds.Clear();
+            PendingRestoredBodies.Clear();
+            _hostAnnounced = false;
+            _lastHostId = null;
+        }
+
+        internal static void OnTogetherSpeciesRebuilt()
+        {
+            try
+            {
+                CharacterRuntime.RefreshLocalBody();
+                if (!MultiplayerBridge.IsRunning || MultiplayerBridge.IsServer) return;
+                CharacterRuntime.TryGetLocalBody(out var localBody);
+                foreach (var pair in SnapshotAssignments())
+                    ApplyAssignment(pair.Key, pair.Value, applyStats: false, localBody);
+            }
+            catch (Exception ex)
+            {
+                Warn("OnTogetherSpeciesRebuilt failed: " + ex.GetBaseException().Message);
+            }
+        }
+
         private static JToken OnSelectFromClient(uint sender, JToken payload)
         {
             if (!MultiplayerBridge.IsServer) return new JObject { ["ok"] = false };
@@ -430,6 +457,11 @@ namespace CUCharacterLib
                 CharacterSaveCompat.ForgetParkedBody(clearedBody);
             if (id.Length > 0 && (payload as JObject)?["menuChoice"]?.Type == JTokenType.Boolean &&
                 payload.Value<bool>("menuChoice")) PendingChoices[sender] = id;
+            if (id.Length > 0 && CharacterRegistry.TryGet(id, out var selectedDef) &&
+                CharacterRegistry.TryGetTemplate(selectedDef, out int selectedTpl))
+            {
+                TogetherCompat.TrySetServerLobbySpecies(sender, selectedTpl);
+            }
             Assignments[sender] = id;
             ApplyAssignment(sender, id, applyStats: true);
             BroadcastState(sender, id);
@@ -536,6 +568,18 @@ namespace CUCharacterLib
                 if (CharacterRuntime.TryGetId(body, out _)) CharacterRuntime.Clear(body);
                 Warn("character '" + id + "' is not registered on this peer; keeping template species.");
                 return;
+            }
+
+            if (applyStats && MultiplayerBridge.IsServer &&
+                CharacterRegistry.TryGetTemplate(definition, out int template) &&
+                body.charType != template)
+            {
+                if (TogetherCompat.TryEnsureServerPlayerTemplate(body, template, out var rebuiltBody) && rebuiltBody != null)
+                {
+                    body = rebuiltBody;
+                    CharacterRuntime.TryGetLocalBody(out localBody);
+                    isLocal = body == localBody;
+                }
             }
 
             // Consume a menu choice once, including when the body is already active.

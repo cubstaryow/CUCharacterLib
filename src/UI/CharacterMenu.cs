@@ -57,6 +57,7 @@ namespace CUCharacterLib
         private static ScrollRect _detailScroll;
         private static CharacterDefinition _detailDefinition;
         private static bool _suppressVanillaClear;
+        private static bool _syncingTogetherTemplate;
 
         private static readonly MethodInfo UpdateCharacterTextMethod =
             AccessTools.Method(typeof(PreRunScript), "UpdateCharacterText");
@@ -73,6 +74,7 @@ namespace CUCharacterLib
             SelectedId = null;
             CharacterSession.Clear();
             CharacterSaveCompat.ClearParkedSession();
+            CharacterNetwork.ClearServerAssignmentsForMenu();
             _menu = null;
             _charSelect = null;
             _entryObject = null;
@@ -116,7 +118,49 @@ namespace CUCharacterLib
 
         internal static void OnUpdateCharacterText(PreRunScript pr)
         {
+            if (!_syncingTogetherTemplate && TogetherCompat.IsRunning &&
+                TryGetSelected(out var definition) && CharacterRegistry.TryGetTemplate(definition, out int template))
+            {
+                if (TogetherCompat.IsSpeciesLocked && PreRunScript.characterSelected != template)
+                {
+                    SelectedId = null;
+                    CharacterSession.Clear();
+                    RefreshUi();
+                    return;
+                }
+                if (PreRunScript.characterSelected != template)
+                    OnTogetherCharSelectOpened();
+            }
             ApplySelectedText(pr);
+        }
+
+        internal static void OnTogetherCharSelectOpened()
+        {
+            if (_syncingTogetherTemplate) return;
+            if (!TryGetSelected(out var definition) || !CharacterRegistry.TryGetTemplate(definition, out int template))
+                return;
+            if (TogetherCompat.IsSpeciesLocked)
+            {
+                if (PreRunScript.characterSelected != template)
+                {
+                    SelectedId = null;
+                    CharacterSession.Clear();
+                    RefreshUi();
+                    CharacterLibPlugin.Log?.LogInfo(
+                        "[CUCharacterLib] cleared custom selection '" + definition.Id + "' because Together locked species #" + PreRunScript.characterSelected + ".");
+                }
+                return;
+            }
+            _syncingTogetherTemplate = true;
+            try
+            {
+                TogetherCompat.NotifyLocalTemplateSelected(template);
+                if (_menu != null) ApplySelectedText(_menu);
+            }
+            finally
+            {
+                _syncingTogetherTemplate = false;
+            }
         }
 
         internal static void OnSelectCharacterPrefix(int chr)
@@ -139,6 +183,13 @@ namespace CUCharacterLib
         {
             if (pr == null || definition == null) return;
             if (!CharacterRegistry.TryGetTemplate(definition, out int template)) return;
+            if (TogetherCompat.IsRunning && TogetherCompat.IsSpeciesLocked && PreRunScript.characterSelected != template)
+            {
+                CharacterLibPlugin.Log?.LogWarning(
+                    "[CUCharacterLib] cannot select '" + definition.Id + "' (template #" + template + "): Together locked species #" + PreRunScript.characterSelected + ".");
+                RefreshUi();
+                return;
+            }
 
             string previous = SelectedId, previousLocal = CharacterSession.LocalId;
             SelectedId = definition.Id;
@@ -165,6 +216,17 @@ namespace CUCharacterLib
             finally
             {
                 _suppressVanillaClear = false;
+            }
+
+            // Ensure Together's local species state and lobby selection reflect our template.
+            _syncingTogetherTemplate = true;
+            try
+            {
+                TogetherCompat.NotifyLocalTemplateSelected(template);
+            }
+            finally
+            {
+                _syncingTogetherTemplate = false;
             }
 
             // Together may block SelectCharacter (species lock); still refresh the preview text.

@@ -102,8 +102,17 @@ namespace CUCharacterLib
                 }
                 else if (!string.IsNullOrEmpty(CharacterMenu.SelectedId))
                 {
-                    CharacterLibPlugin.Log?.LogWarning(
-                        "[CUCharacterLib] selected character '" + CharacterMenu.SelectedId + "' does not match spawned template #" + chr + "; leaving vanilla body.");
+                    if (CharacterRuntime.IsMultiplayerActive && CharacterMenu.TryGetSelected(out var pendingDef))
+                    {
+                        CharacterSession.LocalId = pendingDef.Id;
+                        CharacterLibPlugin.Log?.LogInfo(
+                            "[CUCharacterLib] selected character '" + CharacterMenu.SelectedId + "' differs from initial spawn template #" + chr + "; awaiting Together species sync.");
+                    }
+                    else
+                    {
+                        CharacterLibPlugin.Log?.LogWarning(
+                            "[CUCharacterLib] selected character '" + CharacterMenu.SelectedId + "' does not match spawned template #" + chr + "; leaving vanilla body.");
+                    }
                 }
             }
             catch (Exception ex)

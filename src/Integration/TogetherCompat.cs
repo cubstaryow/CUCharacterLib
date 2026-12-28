@@ -42,6 +42,7 @@ namespace CUCharacterLib
         private static FieldInfo _writeContextField;
         private static FieldInfo _writeContextFallback1;
         private static FieldInfo _writeContextFallback2;
+        private static bool _writeContextIsScoped;
         private static PropertyInfo _usesSlotLayout;
         private static PropertyInfo _slotArmed;
         private static MethodInfo _resolvePlayerFile;
@@ -55,9 +56,28 @@ namespace CUCharacterLib
         private static FieldInfo _playerBodyField;
         private static PropertyInfo _playerBodyProp;
         private static MethodInfo _playerOnDestroyMethod;
+        private static FieldInfo _playerSelectedCharField;
+        private static PropertyInfo _playerIdProp;
+        private static PropertyInfo _allPlayersProp;
+        private static FieldInfo _knetidIdField;
+
+        private static Type _charSelectWaitType;
+        private static PropertyInfo _cswWaitingProp;
+        private static PropertyInfo _cswSpeciesLockedProp;
+        private static MethodInfo _cswOnLocalBrowsed;
+        private static MethodInfo _cswClientEnterWait;
+        private static MethodInfo _cswClientEnterLateJoinPick;
+        private static FieldInfo _cswSelectionsField;
+
+        private static Type _charSpawnType;
+        private static MethodInfo _spawnApplySelectedToSyncBody;
+        private static MethodInfo _spawnServerRebuildIfMismatch;
+        private static MethodInfo _spawnClientRebuildLocalIfNeeded;
 
         private static Type _netBodyType;
         private static PropertyInfo _syncBodyProp;
+        private static Type _syncBodyType;
+        private static MethodInfo _syncBodyOnCharChanged;
 
         private static Type _playerSavedStateType;
         private static ConstructorInfo _stateCaptureCtor;
@@ -69,9 +89,14 @@ namespace CUCharacterLib
         private static readonly HashSet<int> PatchedWriteHooks = new HashSet<int>();
         private static readonly HashSet<int> PatchedDisconnectHooks = new HashSet<int>();
         private static readonly HashSet<int> PatchedPlayerDisconnectHooks = new HashSet<int>();
+        private static readonly HashSet<int> PatchedCharSelectHooks = new HashSet<int>();
+        private static readonly HashSet<int> PatchedSpeciesRebuildHooks = new HashSet<int>();
 
         [ThreadStatic]
         private static Stack<string> _loadRunStack;
+
+        [ThreadStatic]
+        private static bool _rebuildingSpecies;
 
         internal static bool IsLoaded => EnsureAssemblyResolved() != null;
         internal static string TogetherVersion { get; private set; } = string.Empty;
@@ -128,6 +153,7 @@ namespace CUCharacterLib
                 EnsureAssemblyResolved();
                 string primary = ReadString(_writeContextField);
                 if (!string.IsNullOrEmpty(primary)) return primary;
+                if (_writeContextIsScoped) return null;
                 string fb1 = ReadString(_writeContextFallback1);
                 if (!string.IsNullOrEmpty(fb1)) return fb1;
                 string fb2 = ReadString(_writeContextFallback2);
@@ -249,6 +275,8 @@ namespace CUCharacterLib
                     if (_writeContextField == _writeContextFallback1) _writeContextFallback1 = null;
                     else if (_writeContextField == _writeContextFallback2) _writeContextFallback2 = null;
                 }
+                _writeContextIsScoped = _writeContextField != null &&
+                    string.Equals(_writeContextField.Name, "ContextWritingFile", StringComparison.Ordinal);
 
                 _usesSlotLayout = _savesystemPatchType.GetProperty("UsesSlotLayout", All);
                 _slotArmed = _savesystemPatchType.GetProperty("SlotArmed", All);
@@ -266,6 +294,12 @@ namespace CUCharacterLib
                 var bodyProp = _scavPlayerType.GetProperty("body", All);
                 if (bodyProp != null && bodyProp.PropertyType == typeof(Body)) _playerBodyProp = bodyProp;
                 _playerOnDestroyMethod = FindMethod(_scavPlayerType, "OnDestroy");
+                var selectedField = _scavPlayerType.GetField("selectedCharacter", All);
+                if (selectedField != null && selectedField.FieldType == typeof(byte)) _playerSelectedCharField = selectedField;
+                _playerIdProp = _scavPlayerType.GetProperty("playerId", All);
+                if (_playerIdProp != null && _playerIdProp.PropertyType.IsValueType)
+                    _knetidIdField = _playerIdProp.PropertyType.GetField("id", All);
+                _allPlayersProp = _scavPlayerType.GetProperty("AllPlayers", All);
                 if (_savesystemPatchType != null)
                 {
                     _resolvePlayerFile = FindMethod(_savesystemPatchType, "ResolvePlayerFile", _scavPlayerType);
@@ -275,8 +309,34 @@ namespace CUCharacterLib
 
             _netBodyType = mp.GetType("Together.NetBody", false);
             _syncBodyProp = _netBodyType?.GetProperty("syncBody", All);
+            _syncBodyType = _syncBodyProp?.PropertyType;
+            if (_syncBodyType != null)
+                _syncBodyOnCharChanged = FindMethod(_syncBodyType, "OnCharacterSelectedChanged");
             if (_syncBodyProp == null)
                 Warn("Together.NetBody.syncBody unavailable; network item grants suspended.");
+
+            _charSelectWaitType = mp.GetType("Together.CharacterSelectWait", false);
+            if (_charSelectWaitType != null)
+            {
+                _cswWaitingProp = _charSelectWaitType.GetProperty("Waiting", All);
+                _cswSpeciesLockedProp = _charSelectWaitType.GetProperty("SpeciesLocked", All);
+                _cswOnLocalBrowsed = FindMethod(_charSelectWaitType, "OnLocalCharacterBrowsed", typeof(int));
+                _cswClientEnterWait = _charSelectWaitType.GetMethods(All)
+                    .FirstOrDefault(m => string.Equals(m.Name, "Client_EnterWait", StringComparison.Ordinal));
+                _cswClientEnterLateJoinPick = FindMethod(_charSelectWaitType, "Client_EnterLateJoinPick");
+                _cswSelectionsField = _charSelectWaitType.GetField("_selections", All);
+            }
+
+            _charSpawnType = mp.GetType("Together.CharacterSpawn", false);
+            if (_charSpawnType != null)
+            {
+                if (_syncBodyType != null && _scavPlayerType != null)
+                    _spawnApplySelectedToSyncBody = FindMethod(_charSpawnType, "ApplySelectedToSyncBody", _syncBodyType, _scavPlayerType);
+                if (_scavPlayerType != null)
+                    _spawnServerRebuildIfMismatch = FindMethod(_charSpawnType, "ServerRebuildBodyIfSpeciesMismatch", _scavPlayerType);
+                if (_scavPlayerType != null && _syncBodyType != null)
+                    _spawnClientRebuildLocalIfNeeded = FindMethod(_charSpawnType, "ClientRebuildLocalBodyIfNeeded", _scavPlayerType, _syncBodyType, typeof(int));
+            }
 
             _playerSavedStateType = mp.GetType("Together.PlayerSavedState", false);
             if (_playerSavedStateType != null)
@@ -470,6 +530,153 @@ namespace CUCharacterLib
             }
             catch
             {
+                return false;
+            }
+        }
+
+        internal static bool IsCharSelectWaiting => ReadBool(_cswWaitingProp);
+        internal static bool IsSpeciesLocked => ReadBool(_cswSpeciesLockedProp);
+
+        internal static void NotifyLocalTemplateSelected(int template)
+        {
+            if (EnsureAssemblyResolved() == null || !IsRunning || IsSpeciesLocked) return;
+            if (template < 0) template = 0;
+            if (template > 2) template = 2;
+            try
+            {
+                PreRunScript.characterSelected = template;
+                var local = _localPlayerField != null ? _localPlayerField.GetValue(null) : _localPlayerProp?.GetValue(null, null);
+                if (local != null && _playerSelectedCharField != null)
+                    _playerSelectedCharField.SetValue(local, (byte)template);
+                if (IsCharSelectWaiting && _cswOnLocalBrowsed != null)
+                    _cswOnLocalBrowsed.Invoke(null, new object[] { template });
+            }
+            catch (Exception ex)
+            {
+                Warn("NotifyLocalTemplateSelected failed: " + ex.GetBaseException().Message);
+            }
+        }
+
+        internal static bool TryInstallCharSelectHooks(Harmony harmony, MethodInfo afterEnterWait)
+        {
+            if (harmony == null || afterEnterWait == null || EnsureAssemblyResolved() == null) return false;
+            lock (InitLock)
+            {
+                int key = afterEnterWait.MetadataToken ^ (harmony.Id?.GetHashCode() ?? 0);
+                if (PatchedCharSelectHooks.Contains(key)) return true;
+                bool any = false;
+                if (_cswClientEnterWait != null)
+                {
+                    harmony.Patch(_cswClientEnterWait, postfix: new HarmonyMethod(afterEnterWait));
+                    any = true;
+                }
+                if (_cswClientEnterLateJoinPick != null)
+                {
+                    harmony.Patch(_cswClientEnterLateJoinPick, postfix: new HarmonyMethod(afterEnterWait));
+                    any = true;
+                }
+                if (any) PatchedCharSelectHooks.Add(key);
+                return any;
+            }
+        }
+
+        internal static bool TryInstallSpeciesRebuildHooks(Harmony harmony, MethodInfo afterClientLocalRebuild, MethodInfo afterSyncSpeciesChanged)
+        {
+            if (harmony == null || EnsureAssemblyResolved() == null) return false;
+            lock (InitLock)
+            {
+                int key = ((afterClientLocalRebuild?.MetadataToken ?? 0) * 397) ^ (afterSyncSpeciesChanged?.MetadataToken ?? 0);
+                if (PatchedSpeciesRebuildHooks.Contains(key)) return true;
+                bool any = false;
+                if (_spawnClientRebuildLocalIfNeeded != null && afterClientLocalRebuild != null)
+                {
+                    harmony.Patch(_spawnClientRebuildLocalIfNeeded, postfix: new HarmonyMethod(afterClientLocalRebuild));
+                    any = true;
+                }
+                if (_syncBodyOnCharChanged != null && afterSyncSpeciesChanged != null)
+                {
+                    harmony.Patch(_syncBodyOnCharChanged, postfix: new HarmonyMethod(afterSyncSpeciesChanged));
+                    any = true;
+                }
+                if (any) PatchedSpeciesRebuildHooks.Add(key);
+                return any;
+            }
+        }
+
+        internal static bool TrySetServerLobbySpecies(uint clientId, int template)
+        {
+            if (EnsureAssemblyResolved() == null || !IsRunning || !IsServer || _allPlayersProp == null || _playerIdProp == null || _knetidIdField == null || _playerSelectedCharField == null)
+                return false;
+            if (template < 0) template = 0;
+            if (template > 2) template = 2;
+            try
+            {
+                var all = _allPlayersProp.GetValue(null, null) as System.Collections.IEnumerable;
+                if (all == null) return false;
+                foreach (var plr in all)
+                {
+                    if (plr == null) continue;
+                    var idObj = _playerIdProp.GetValue(plr, null);
+                    if (idObj == null) continue;
+                    var rawId = _knetidIdField.GetValue(idObj);
+                    if (rawId is ushort cid && cid == clientId)
+                    {
+                        _playerSelectedCharField.SetValue(plr, (byte)template);
+                        if (_cswSelectionsField?.GetValue(null) is System.Collections.IDictionary dict && dict.Contains(idObj))
+                            dict[idObj] = (byte)template;
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Warn("TrySetServerLobbySpecies failed: " + ex.GetBaseException().Message);
+            }
+            return false;
+        }
+
+        internal static bool TryEnsureServerPlayerTemplate(Body body, int template, out Body activeBody)
+        {
+            activeBody = body;
+            if (body == null || EnsureAssemblyResolved() == null || !IsRunning || !IsServer || _rebuildingSpecies)
+                return false;
+            if (template < 0) template = 0;
+            if (template > 2) template = 2;
+            try
+            {
+                var plr = _playerForBody?.Invoke(null, new object[] { body });
+                if (plr == null) return false;
+                if (_playerSelectedCharField != null)
+                {
+                    object currentSel = _playerSelectedCharField.GetValue(plr);
+                    if (!(currentSel is byte b && b == (byte)template))
+                        _playerSelectedCharField.SetValue(plr, (byte)template);
+                }
+                if (_netBodyType != null && _syncBodyProp != null && _spawnApplySelectedToSyncBody != null)
+                {
+                    var netBody = body.GetComponent(_netBodyType);
+                    var sb = netBody != null ? _syncBodyProp.GetValue(netBody, null) : null;
+                    if (sb != null) _spawnApplySelectedToSyncBody.Invoke(null, new[] { sb, plr });
+                }
+                if (body.charType == template) return false;
+                if (_spawnServerRebuildIfMismatch == null) return false;
+
+                _rebuildingSpecies = true;
+                try
+                {
+                    _spawnServerRebuildIfMismatch.Invoke(null, new[] { plr });
+                }
+                finally
+                {
+                    _rebuildingSpecies = false;
+                }
+                if (TryGetPlayerBody(plr, out var rebuilt) && rebuilt != null)
+                    activeBody = rebuilt;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Warn("TryEnsureServerPlayerTemplate failed: " + ex.GetBaseException().Message);
                 return false;
             }
         }

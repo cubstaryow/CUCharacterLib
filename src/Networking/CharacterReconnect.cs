@@ -184,6 +184,16 @@ namespace CUCharacterLib
                 message = "该存档没有明确的选角记录，拒绝重建。";
                 return false;
             }
+            if (reconnect && MultiplayerBridge.IsServer && body != null && payload != null &&
+                payload["id"]?.Type == JTokenType.String &&
+                CharacterRegistry.TryGet(payload.Value<string>("id"), out var defCheck) && !defCheck.IsNetworkPlaceholder &&
+                CharacterRegistry.TryGetTemplate(defCheck, out int wantedTemplate) &&
+                payload.Value<int?>("template") == wantedTemplate &&
+                body.charType != wantedTemplate)
+            {
+                if (TogetherCompat.TryEnsureServerPlayerTemplate(body, wantedTemplate, out var rebuilt) && rebuilt != null)
+                    body = rebuilt;
+            }
             if (body == null || payload == null || payload["id"]?.Type != JTokenType.String ||
                 payload["instanceId"]?.Type != JTokenType.String ||
                 !Guid.TryParseExact(payload.Value<string>("instanceId"), "N", out var instance) || instance == Guid.Empty ||
